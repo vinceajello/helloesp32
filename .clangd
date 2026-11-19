@@ -1,0 +1,14 @@
+Diagnostics:
+  Suppress:
+    - pp_file_not_found
+    - static_assert_requirement_failed
+
+CompileFlags:
+  Add:
+    - --target=xtensa-esp32s3-elf
+    - -D__XTENSA__
+  Remove:
+    - -mlongcalls
+    - -fno-tree-switch-conversion
+    - -mdisable-hardware-atomics
+    - -fstrict-volatile-bitfields
