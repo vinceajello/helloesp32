@@ -5,12 +5,14 @@
 #include "display/display.h"    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"  // Graphics definitions
 #include "pmu/pmu.h"            // Power Management Unit (PMU) header
+#include "wifi/wifi_scan.h"     // Wi-Fi scanning routines
 
 void setup() {
     // Start USB Serial communication so you can print debug text to your PC
     Serial.begin(115200);
 
-    Wire.begin(I2C_SDA, I2C_SCL);  // Start I2C communication
+    // --- Start I2C communication
+    Wire.begin(I2C_SDA, I2C_SCL);
 
     delay(200);  // Wait for power stabilization
 
@@ -22,6 +24,9 @@ void setup() {
 
     // --- INITIALIZE THE GRAPHICS ---
     graphics_init();
+
+    // --- INITIALIZE WI-FI ---
+    wifi_init();
 
     // -------------------------------
 
@@ -38,6 +43,11 @@ void setup() {
 
     // Automatically center the text label in the middle of the 368x448 screen
     lv_obj_center(label);
+
+    // -------------------------------
+
+    // --- START WIFI SCAN ---
+    wifi_scan_start_async();
 }
 
 // =========================================================================
@@ -47,6 +57,9 @@ void setup() {
 void loop() {
     // Let LVGL do its work: redraw changed pixels, run animations, and check timers
     lv_timer_handler();
+
+    // Check WiFi scan status and periodically trigger fresh scans
+    wifi_scan_update();
 
     // Pause for 5 milliseconds so the ESP32's background Wi-Fi/system tasks can breathe
     delay(5);
