@@ -47,6 +47,8 @@ void graphics_init() {
     lv_disp_drv_register(&disp_drv);
 
     screen = lv_scr_act();
+
+    set_background_color(lv_color_hex(0x000000));
 }
 
 void set_background_color(lv_color_t color) { lv_obj_set_style_bg_color(screen, color, 0); }

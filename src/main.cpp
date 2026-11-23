@@ -2,10 +2,15 @@
 #include <Arduino.h>  // Core Arduino functions (setup, loop, delay, Serial)
 #include <Wire.h>     // Lets the ESP32 talk over I2C (two wires) to helper chips
 
+#include <cstdint>
+
 #include "display/display.h"    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"  // Graphics definitions
 #include "pmu/pmu.h"            // Power Management Unit (PMU) header
-#include "wifi/wifi_scan.h"     // Wi-Fi scanning routines
+#include "ui/boot_sequence/ui_boot_sequence.h"
+#include "wifi/wifi_scan.h"  // Wi-Fi scanning routines
+
+bool initialized = false;
 
 void setup() {
     // Start USB Serial communication so you can print debug text to your PC
@@ -25,26 +30,21 @@ void setup() {
     // --- INITIALIZE THE GRAPHICS ---
     graphics_init();
 
+    UIBootSequence boot(screen);
+
+    boot.hello();
+    delay(1000);
+    boot.step("Display init...", true);
+    delay(500);
+    boot.step("Initializing PMU...", true);
+    delay(500);
+    boot.step("Initializing Graphics...", true);
+    delay(500);
+
     // --- INITIALIZE WI-FI ---
+    boot.step("Initializing Wi-Fi...", true);
     wifi_init();
-
-    // -------------------------------
-
-    set_background_color(lv_color_hex(0x000000));
-
-    // Create a new text label widget and place it onto the screen
-    lv_obj_t* label = lv_label_create(screen);
-
-    // Set the words the label will show
-    lv_label_set_text(label, "Hello ESP32!");
-
-    // Color the text bright neon green (hex RGB color: 00=Red, FF=Green, 88=Blue)
-    lv_obj_set_style_text_color(label, lv_color_hex(0x00FF88), 0);
-
-    // Automatically center the text label in the middle of the 368x448 screen
-    lv_obj_center(label);
-
-    // -------------------------------
+    delay(500);
 
     // --- START WIFI SCAN ---
     wifi_scan_start_async();
