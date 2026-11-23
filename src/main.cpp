@@ -34,15 +34,15 @@ void setup() {
 
     boot.hello();
     delay(1000);
-    boot.step("Display init...", true);
+    boot.step("Display init", true);
     delay(500);
-    boot.step("Initializing PMU...", true);
+    boot.step("Initializing PMU", true);
     delay(500);
-    boot.step("Initializing Graphics...", true);
+    boot.step("Initializing Graphics", true);
     delay(500);
 
     // --- INITIALIZE WI-FI ---
-    boot.step("Initializing Wi-Fi...", true);
+    boot.step("Initializing Wi-Fi", true);
     wifi_init();
     delay(500);
 
