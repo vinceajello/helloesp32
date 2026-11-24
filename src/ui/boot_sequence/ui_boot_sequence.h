@@ -20,6 +20,9 @@ class UIBootSequence {
 
     void step(const char* msg, bool success);
 
+    void write_message(const char* msg);
+    void write_error(const char* msg);
+
    private:
     void _create_step_label(const char* msg, uint32_t color);
 };

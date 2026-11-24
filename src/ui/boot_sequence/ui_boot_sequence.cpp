@@ -4,10 +4,22 @@
 
 UIBootSequence::UIBootSequence(lv_obj_t* targetScreen) : screen(targetScreen) {}
 
+void UIBootSequence::hello() { _create_step_label("Hello ESP32!", green); }
+
 void UIBootSequence::step(const char* msg, bool success) {
     uint32_t color = success ? green : red;
     String message = String(msg) + " ......... " + (success ? "OK" : "FAIL");
     _create_step_label(message.c_str(), color);
+}
+
+void UIBootSequence::write_message(const char* msg) {
+    _create_step_label(msg, green);
+    lv_refr_now(NULL);
+}
+
+void UIBootSequence::write_error(const char* msg) {
+    _create_step_label(msg, red);
+    lv_refr_now(NULL);
 }
 
 void UIBootSequence::_create_step_label(const char* msg, uint32_t color) {
@@ -19,5 +31,3 @@ void UIBootSequence::_create_step_label(const char* msg, uint32_t color) {
 
     lv_refr_now(NULL);
 }
-
-void UIBootSequence::hello() { _create_step_label("Hello ESP32!", green); }
