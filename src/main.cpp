@@ -2,17 +2,22 @@
 #include <Arduino.h>  // Core Arduino functions (setup, loop, delay, Serial)
 #include <Wire.h>     // Lets the ESP32 talk over I2C (two wires) to helper chips
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 
-#include "display/display.h"    // Hardware pin definitions (private to this file)
-#include "graphics/graphics.h"  // Graphics definitions
-#include "pmu/pmu.h"            // Power Management Unit (PMU) header
-#include "ssd/ssd.h"            // MicroSD card and setup variables
-#include "ui/boot_sequence/ui_boot_sequence.h"
-#include "wifi/wifi_scan.h"  // Wi-Fi scanning routines
+#include "WString.h"
+#include "display/display.h"                    // Hardware pin definitions (private to this file)
+#include "graphics/graphics.h"                  // Graphics definitions
+#include "pmu/pmu.h"                            // Power Management Unit (PMU) header
+#include "ssd/ssd.h"                            // MicroSD card and setup variables
+#include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
+#include "wifi/wifi_scan.h"                     // WiFi scanning routines
 
 bool initialized = false;
+String WIFI_SSID = String("");
+String WIFI_PASSWORD = String("");
+
 std::map<String, String> setup_vars;
 
 void setup() {
@@ -44,11 +49,12 @@ void setup() {
     boot.step("Initializing Graphics", true);
     delay(500);
 
-    // --- INITIALIZE SSD & LOAD SETUP VARIABLES ---
+    // --- INITIALIZE SSD ---
     bool ssd_ok = ssd_init();
     boot.step("Initializing SSD", ssd_ok);
     delay(500);
 
+    // --- LOAD SETUP VARIABLES ---
     bool setup_ok = ssd_ok && ssd_read_setup_variables(setup_vars);
     boot.step("Reading setup.txt", setup_ok);
     if (setup_ok) {
@@ -58,13 +64,27 @@ void setup() {
     }
     delay(500);
 
-    // --- INITIALIZE WI-FI ---
-    boot.step("Initializing Wi-Fi", true);
+    // --- CHECK REQUIRED ENV VARIABLES ---
+    bool required_ok = setup_ok && setup_vars["SSID"].length() > 0 && setup_vars["PASSWORD"].length() > 0;
+    boot.step("Checking required env variables", required_ok);
+    delay(500);
+
+    WIFI_SSID = setup_vars["SSID"];
+    WIFI_PASSWORD = setup_vars["PASSWORD"];
+
+    // --- INITIALIZE WIFI ---
+    boot.step("Initializing WiFi", true);
     wifi_init();
     delay(500);
 
+    // --- CONNECTING TO WIFI ---
+    boot.write_message((String("Connecting to ") + WIFI_SSID + "...").c_str());
+    bool wifi_ok = wifi_connect(WIFI_SSID, WIFI_PASSWORD);
+    boot.step("Connected to WiFi", wifi_ok);
+    delay(500);
+
     // --- START WIFI SCAN ---
-    wifi_scan_start_async();
+    // wifi_scan_start_async();
 }
 
 // =========================================================================
@@ -76,8 +96,8 @@ void loop() {
     lv_timer_handler();
 
     // Check WiFi scan status and periodically trigger fresh scans
-    wifi_scan_update();
+    // wifi_scan_update();
 
-    // Pause for 5 milliseconds so the ESP32's background Wi-Fi/system tasks can breathe
+    // Pause for 5 milliseconds so the ESP32's background WiFi/system tasks can breathe
     delay(5);
 }
