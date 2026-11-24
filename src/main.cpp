@@ -3,14 +3,17 @@
 #include <Wire.h>     // Lets the ESP32 talk over I2C (two wires) to helper chips
 
 #include <cstdint>
+#include <map>
 
 #include "display/display.h"    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"  // Graphics definitions
 #include "pmu/pmu.h"            // Power Management Unit (PMU) header
+#include "ssd/ssd.h"            // MicroSD card and setup variables
 #include "ui/boot_sequence/ui_boot_sequence.h"
 #include "wifi/wifi_scan.h"  // Wi-Fi scanning routines
 
 bool initialized = false;
+std::map<String, String> setup_vars;
 
 void setup() {
     // Start USB Serial communication so you can print debug text to your PC
@@ -39,6 +42,20 @@ void setup() {
     boot.step("Initializing PMU", true);
     delay(500);
     boot.step("Initializing Graphics", true);
+    delay(500);
+
+    // --- INITIALIZE SSD & LOAD SETUP VARIABLES ---
+    bool ssd_ok = ssd_init();
+    boot.step("Initializing SSD", ssd_ok);
+    delay(500);
+
+    bool setup_ok = ssd_ok && ssd_read_setup_variables(setup_vars);
+    boot.step("Reading setup.txt", setup_ok);
+    if (setup_ok) {
+        for (const auto& entry : setup_vars) {
+            Serial.printf("[Setup] %s = %s\n", entry.first.c_str(), entry.second.c_str());
+        }
+    }
     delay(500);
 
     // --- INITIALIZE WI-FI ---
