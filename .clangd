@@ -7,6 +7,12 @@ CompileFlags:
   Add:
     - --target=xtensa-esp32s3-elf
     - -D__XTENSA__
+    - -isystem/Users/vince/.platformio/packages/toolchain-xtensa-esp-elf/xtensa-esp-elf/include/c++/14.2.0
+    - -isystem/Users/vince/.platformio/packages/toolchain-xtensa-esp-elf/xtensa-esp-elf/include/c++/14.2.0/xtensa-esp-elf/esp32s3/no-rtti
+    - -isystem/Users/vince/.platformio/packages/toolchain-xtensa-esp-elf/xtensa-esp-elf/include/c++/14.2.0/backward
+    - -isystem/Users/vince/.platformio/packages/toolchain-xtensa-esp-elf/lib/gcc/xtensa-esp-elf/14.2.0/include
+    - -isystem/Users/vince/.platformio/packages/toolchain-xtensa-esp-elf/lib/gcc/xtensa-esp-elf/14.2.0/include-fixed
+    - -isystem/Users/vince/.platformio/packages/toolchain-xtensa-esp-elf/xtensa-esp-elf/include
   Remove:
     - -mlongcalls
     - -fno-tree-switch-conversion
