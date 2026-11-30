@@ -7,6 +7,7 @@
 #include "display/display.h"                    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"                  // Graphics definitions
 #include "audio/audio.h"                        // Audio codec (ES8311) and speaker
+#include "mic/mic.h"                            // Microphone (ES8311 ADC)
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
@@ -54,6 +55,11 @@ void setup() {
     if (audio_ok) {
         audio_beep(1200, 250);
     }
+    delay(300);
+
+    // --- INITIALIZE MICROPHONE ---
+    bool mic_ok = mic_init();
+    boot.step("Initializing Microphone", mic_ok);
     delay(300);
 
     // --- INITIALIZE SSD ---
