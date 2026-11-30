@@ -12,6 +12,7 @@
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
+#include "usb_mtp/usb_mtp.h"                    // USB MTP responder (composite with CDC)
 #include "wifi/wifi_scan.h"                     // WiFi scanning routines
 
 bool initialized = false;
@@ -52,6 +53,11 @@ void setup() {
     // --- INITIALIZE SSD ---
     bool ssd_ok = ssd_init();
     boot.step("Initializing SSD", ssd_ok);
+    delay(500);
+
+    // --- INITIALIZE USB MTP ---
+    usb_mtp_init();
+    boot.step("Initializing USB MTP", true);
     delay(500);
 
     // --- LOAD SETUP VARIABLES ---
