@@ -8,6 +8,7 @@
 #include "graphics/graphics.h"                  // Graphics definitions
 #include "audio/audio.h"                        // Audio codec (ES8311) and speaker
 #include "mic/mic.h"                            // Microphone (ES8311 ADC)
+#include "buttons/buttons.h"                    // Onboard buttons (BOOT & PWR)
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
@@ -62,6 +63,11 @@ void setup() {
     boot.step("Initializing Microphone", mic_ok);
     delay(300);
 
+    // --- INITIALIZE BUTTONS ---
+    bool buttons_ok = buttons_init();
+    boot.step("Initializing Buttons", buttons_ok);
+    delay(300);
+
     // --- INITIALIZE SSD ---
     bool ssd_ok = ssd_init();
     boot.step("Initializing SSD", ssd_ok);
@@ -98,6 +104,9 @@ void setup() {
 
     // --- START WIFI SCAN ---
     // wifi_scan_start_async();
+
+    // --- BUTTON VISUAL FEEDBACK WIDGET ---
+    buttons_create_feedback_ui(screen);
 }
 
 // =========================================================================
@@ -105,6 +114,12 @@ void setup() {
 // =========================================================================
 
 void loop() {
+    // Poll button states
+    buttons_update();
+
+    // Update on-screen visual feedback when buttons are pressed
+    buttons_update_feedback_ui();
+
     // Let LVGL do its work: redraw changed pixels, run animations, and check timers
     lv_timer_handler();
 
