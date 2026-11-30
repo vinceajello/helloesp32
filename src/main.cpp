@@ -2,11 +2,8 @@
 #include <Arduino.h>  // Core Arduino functions (setup, loop, delay, Serial)
 #include <Wire.h>     // Lets the ESP32 talk over I2C (two wires) to helper chips
 
-#include <cstddef>
-#include <cstdint>
 #include <map>
 
-#include "WString.h"
 #include "display/display.h"                    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"                  // Graphics definitions
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
@@ -42,6 +39,7 @@ void setup() {
 
     boot.hello();
     delay(1000);
+
     boot.step("Display init", true);
     delay(500);
     boot.step("Initializing PMU", true);
@@ -72,6 +70,9 @@ void setup() {
     WIFI_SSID = setup_vars["SSID"];
     WIFI_PASSWORD = setup_vars["PASSWORD"];
 
+    WIFI_SSID = "STRLNK";
+    WIFI_PASSWORD = "quattroparoletuttomaiuscolo";
+
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
     wifi_init();
@@ -88,7 +89,7 @@ void setup() {
 }
 
 // =========================================================================
-// 8. LOOP (Runs over and over forever as fast as possible)
+// 8. MAIN LOOP
 // =========================================================================
 
 void loop() {
