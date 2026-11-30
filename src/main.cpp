@@ -6,6 +6,7 @@
 
 #include "display/display.h"                    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"                  // Graphics definitions
+#include "audio/audio.h"                        // Audio codec (ES8311) and speaker
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
@@ -47,6 +48,14 @@ void setup() {
     boot.step("Initializing Graphics", true);
     delay(500);
 
+    // --- INITIALIZE AUDIO ---
+    bool audio_ok = audio_init();
+    boot.step("Initializing Audio", audio_ok);
+    if (audio_ok) {
+        audio_beep(1200, 250);
+    }
+    delay(300);
+
     // --- INITIALIZE SSD ---
     bool ssd_ok = ssd_init();
     boot.step("Initializing SSD", ssd_ok);
@@ -69,9 +78,6 @@ void setup() {
 
     WIFI_SSID = setup_vars["SSID"];
     WIFI_PASSWORD = setup_vars["PASSWORD"];
-
-    WIFI_SSID = "STRLNK";
-    WIFI_PASSWORD = "quattroparoletuttomaiuscolo";
 
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
