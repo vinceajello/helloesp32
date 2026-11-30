@@ -2,10 +2,6 @@
 #include <Arduino.h>  // Core Arduino functions (setup, loop, delay, Serial)
 #include <Wire.h>     // Lets the ESP32 talk over I2C (two wires) to helper chips
 
-#include <cstddef>
-#include <cstdint>
-#include <map>
-
 #include "WString.h"
 #include "display/display.h"                    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"                  // Graphics definitions

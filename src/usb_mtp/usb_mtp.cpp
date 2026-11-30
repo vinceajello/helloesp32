@@ -50,6 +50,8 @@ constexpr uint16_t MTP_OP_GET_OBJECT_PROPS_SUPPORTED = 0x9801;
 constexpr uint16_t MTP_OP_GET_OBJECT_PROP_DESC = 0x9802;
 constexpr uint16_t MTP_OP_GET_OBJECT_PROP_VALUE = 0x9803;
 constexpr uint16_t MTP_OP_SET_OBJECT_PROP_VALUE = 0x9804;
+constexpr uint16_t MTP_OP_GET_OBJECT_PROP_LIST = 0x9805;
+constexpr uint16_t MTP_OP_SEND_OBJECT_PROP_LIST = 0x9808;
 
 // MTP Response Codes
 constexpr uint16_t MTP_RESP_OK = 0x2001;
@@ -336,7 +338,8 @@ static void handle_get_device_info(uint32_t tx_id) {
         MTP_OP_GET_DEVICE_PROP_DESC, MTP_OP_GET_DEVICE_PROP_VALUE,
         MTP_OP_GET_PARTIAL_OBJECT, MTP_OP_GET_OBJECT_PROPS_SUPPORTED,
         MTP_OP_GET_OBJECT_PROP_DESC, MTP_OP_GET_OBJECT_PROP_VALUE,
-        MTP_OP_SET_OBJECT_PROP_VALUE
+        MTP_OP_SET_OBJECT_PROP_VALUE, MTP_OP_GET_OBJECT_PROP_LIST,
+        MTP_OP_SEND_OBJECT_PROP_LIST
     });
     push_u16_array(d, {SSD_MTP_EVENT_OBJECT_ADDED, SSD_MTP_EVENT_OBJECT_REMOVED, SSD_MTP_EVENT_OBJECT_INFO_CHANGED});
     push_u16_array(d, {MTP_PROP_DEVICE_FRIENDLY_NAME});
@@ -692,6 +695,214 @@ static void handle_set_object_prop_value(uint32_t tx_id, uint32_t handle, uint32
     send_response(MTP_RESP_OK, tx_id);
 }
 
+static void append_prop_elem_u16(std::vector<uint8_t>& d, uint32_t handle, uint16_t prop, uint16_t val) {
+    push_u32(d, handle);
+    push_u16(d, prop);
+    push_u16(d, 0x0004);  // UINT16
+    push_u16(d, val);
+}
+
+static void append_prop_elem_u32(std::vector<uint8_t>& d, uint32_t handle, uint16_t prop, uint32_t val) {
+    push_u32(d, handle);
+    push_u16(d, prop);
+    push_u16(d, 0x0006);  // UINT32
+    push_u32(d, val);
+}
+
+static void append_prop_elem_u64(std::vector<uint8_t>& d, uint32_t handle, uint16_t prop, uint64_t val) {
+    push_u32(d, handle);
+    push_u16(d, prop);
+    push_u16(d, 0x0008);  // UINT64
+    push_u64(d, val);
+}
+
+static void append_prop_elem_str(std::vector<uint8_t>& d, uint32_t handle, uint16_t prop, const String& val) {
+    push_u32(d, handle);
+    push_u16(d, prop);
+    push_u16(d, 0xFFFF);  // String
+    push_mtp_string(d, val);
+}
+
+static void append_prop_elem_uid(std::vector<uint8_t>& d, uint32_t handle, uint16_t prop) {
+    push_u32(d, handle);
+    push_u16(d, prop);
+    push_u16(d, 0x000A);  // UINT128
+    push_u64(d, handle);
+    push_u64(d, 0);
+}
+
+static void append_object_props(std::vector<uint8_t>& d, uint32_t& count, const SsdObjectInfo& info, uint16_t req_prop) {
+    auto match = [req_prop](uint16_t p) {
+        return (req_prop == 0 || req_prop == 0xFFFFU || req_prop == p);
+    };
+
+    if (match(MTP_OBJ_PROP_STORAGE_ID)) {
+        append_prop_elem_u32(d, info.handle, MTP_OBJ_PROP_STORAGE_ID, MTP_STORAGE_ID);
+        count++;
+    }
+    if (match(MTP_OBJ_PROP_OBJECT_FORMAT)) {
+        append_prop_elem_u16(d, info.handle, MTP_OBJ_PROP_OBJECT_FORMAT, guess_format(info));
+        count++;
+    }
+    if (match(MTP_OBJ_PROP_PROTECTION_STATUS)) {
+        append_prop_elem_u16(d, info.handle, MTP_OBJ_PROP_PROTECTION_STATUS, 0);
+        count++;
+    }
+    if (match(MTP_OBJ_PROP_OBJECT_SIZE)) {
+        append_prop_elem_u64(d, info.handle, MTP_OBJ_PROP_OBJECT_SIZE, info.size);
+        count++;
+    }
+    if (match(MTP_OBJ_PROP_OBJECT_FILE_NAME)) {
+        append_prop_elem_str(d, info.handle, MTP_OBJ_PROP_OBJECT_FILE_NAME, info.name);
+        count++;
+    }
+    if (match(MTP_OBJ_PROP_PARENT_OBJECT)) {
+        uint32_t p = (info.parent_handle == SSD_ROOT_HANDLE) ? 0 : info.parent_handle;
+        append_prop_elem_u32(d, info.handle, MTP_OBJ_PROP_PARENT_OBJECT, p);
+        count++;
+    }
+    if (match(MTP_OBJ_PROP_PERSISTENT_UID)) {
+        append_prop_elem_uid(d, info.handle, MTP_OBJ_PROP_PERSISTENT_UID);
+        count++;
+    }
+    if (match(MTP_OBJ_PROP_NAME)) {
+        append_prop_elem_str(d, info.handle, MTP_OBJ_PROP_NAME, info.name);
+        count++;
+    }
+}
+
+static void handle_get_object_prop_list(uint32_t tx_id, uint32_t handle, uint32_t format, uint32_t prop_code, uint32_t group_code, uint32_t depth) {
+    (void)group_code;
+    std::vector<uint8_t> props_payload;
+    uint32_t count = 0;
+    uint16_t req_prop = static_cast<uint16_t>(prop_code & 0xFFFF);
+
+    std::vector<SsdObjectInfo> targets;
+
+    if (handle == 0 || handle == 0xFFFFFFFFU || handle == SSD_ROOT_HANDLE) {
+        if (depth >= 1 || depth == 0xFFFFFFFFU) {
+            ssd_list_dir_by_handle(SSD_ROOT_HANDLE, targets);
+        }
+    } else {
+        SsdObjectInfo info;
+        if (ssd_stat_handle(handle, &info)) {
+            if (depth == 0 || !info.is_dir) {
+                targets.push_back(info);
+            } else {
+                ssd_list_dir_by_handle(handle, targets);
+            }
+        }
+    }
+
+    for (const auto& item : targets) {
+        if (format == 0 || format == 0xFFFFFFFFU || guess_format(item) == format) {
+            append_object_props(props_payload, count, item, req_prop);
+        }
+    }
+
+    std::vector<uint8_t> d;
+    d.reserve(4 + props_payload.size());
+    push_u32(d, count);
+    d.insert(d.end(), props_payload.begin(), props_payload.end());
+
+    send_data_container(MTP_OP_GET_OBJECT_PROP_LIST, tx_id, d);
+    send_response(MTP_RESP_OK, tx_id);
+}
+
+static void handle_send_object_prop_list(uint32_t tx_id, uint32_t cmd_storage, uint32_t cmd_parent, uint32_t cmd_format) {
+    std::vector<uint8_t> payload;
+    if (!read_incoming_data_container(payload, nullptr)) {
+        send_response(MTP_RESP_GENERAL_ERROR, tx_id);
+        return;
+    }
+    if (payload.size() < 4) {
+        send_response(MTP_RESP_GENERAL_ERROR, tx_id);
+        return;
+    }
+
+    uint32_t num_props = payload[0] | (static_cast<uint32_t>(payload[1]) << 8) |
+                         (static_cast<uint32_t>(payload[2]) << 16) | (static_cast<uint32_t>(payload[3]) << 24);
+
+    uint32_t storage_id = (cmd_storage != 0) ? cmd_storage : MTP_STORAGE_ID;
+    uint32_t parent = cmd_parent;
+    uint16_t format = static_cast<uint16_t>(cmd_format);
+    uint64_t file_size = 0;
+    String filename;
+
+    size_t off = 4;
+    for (uint32_t i = 0; i < num_props && (off + 8) <= payload.size(); ++i) {
+        off += 4;  // skip obj_handle
+        uint16_t prop = payload[off] | (static_cast<uint16_t>(payload[off + 1]) << 8);
+        off += 2;
+        uint16_t type = payload[off] | (static_cast<uint16_t>(payload[off + 1]) << 8);
+        off += 2;
+
+        if (type == 0x0004) {  // UINT16
+            if (off + 2 > payload.size()) break;
+            uint16_t val = payload[off] | (static_cast<uint16_t>(payload[off + 1]) << 8);
+            off += 2;
+            if (prop == MTP_OBJ_PROP_OBJECT_FORMAT) format = val;
+        } else if (type == 0x0006) {  // UINT32
+            if (off + 4 > payload.size()) break;
+            uint32_t val = payload[off] | (static_cast<uint16_t>(payload[off + 1]) << 8) |
+                           (static_cast<uint32_t>(payload[off + 2]) << 16) | (static_cast<uint32_t>(payload[off + 3]) << 24);
+            off += 4;
+            if (prop == MTP_OBJ_PROP_STORAGE_ID) storage_id = val;
+            else if (prop == MTP_OBJ_PROP_PARENT_OBJECT) parent = val;
+        } else if (type == 0x0008) {  // UINT64
+            if (off + 8 > payload.size()) break;
+            uint64_t low = payload[off] | (static_cast<uint32_t>(payload[off + 1]) << 8) |
+                           (static_cast<uint32_t>(payload[off + 2]) << 16) | (static_cast<uint32_t>(payload[off + 3]) << 24);
+            uint64_t high = payload[off + 4] | (static_cast<uint32_t>(payload[off + 5]) << 8) |
+                            (static_cast<uint32_t>(payload[off + 6]) << 16) | (static_cast<uint32_t>(payload[off + 7]) << 24);
+            off += 8;
+            if (prop == MTP_OBJ_PROP_OBJECT_SIZE) file_size = low | (high << 32);
+        } else if (type == 0xFFFF) {  // String
+            String s = read_mtp_string(payload.data(), payload.size(), &off);
+            if (prop == MTP_OBJ_PROP_OBJECT_FILE_NAME || prop == MTP_OBJ_PROP_NAME) {
+                if (filename.length() == 0) filename = s;
+            }
+        } else if (type == 0x000A) {  // UINT128
+            off += 16;
+        } else {
+            break;
+        }
+    }
+
+    if (parent == 0 || parent == 0xFFFFFFFFU) {
+        parent = SSD_ROOT_HANDLE;
+    }
+    if (filename.length() == 0) {
+        filename = "New_Item";
+    }
+
+    bool is_dir = (format == MTP_FMT_ASSOCIATION);
+    if (is_dir) {
+        uint32_t new_handle = SSD_INVALID_HANDLE;
+        if (!ssd_create_object(parent, filename.c_str(), true, &new_handle, false)) {
+            send_response(MTP_RESP_ACCESS_DENIED, tx_id);
+            return;
+        }
+        s_has_pending_send = false;
+        uint32_t params[3] = {storage_id, (parent == SSD_ROOT_HANDLE) ? 0 : parent, new_handle};
+        send_response(MTP_RESP_OK, tx_id, params, 3);
+        return;
+    }
+
+    uint32_t new_handle = SSD_INVALID_HANDLE;
+    if (!ssd_create_object(parent, filename.c_str(), false, &new_handle, false)) {
+        send_response(MTP_RESP_ACCESS_DENIED, tx_id);
+        return;
+    }
+    s_has_pending_send = true;
+    s_pending_parent = new_handle;
+    s_pending_name = filename;
+    s_pending_size = static_cast<uint32_t>(file_size);
+
+    uint32_t params[3] = {storage_id, (parent == SSD_ROOT_HANDLE) ? 0 : parent, new_handle};
+    send_response(MTP_RESP_OK, tx_id, params, 3);
+}
+
 static void process_command(const MtpCommandContainer& cmd) {
     uint16_t op = cmd.hdr.code;
     uint32_t tx = cmd.hdr.transaction_id;
@@ -839,6 +1050,12 @@ static void process_command(const MtpCommandContainer& cmd) {
         case MTP_OP_SET_OBJECT_PROP_VALUE:
             handle_set_object_prop_value(tx, cmd.params[0], cmd.params[1]);
             break;
+        case MTP_OP_GET_OBJECT_PROP_LIST:
+            handle_get_object_prop_list(tx, cmd.params[0], cmd.params[1], cmd.params[2], cmd.params[3], cmd.params[4]);
+            break;
+        case MTP_OP_SEND_OBJECT_PROP_LIST:
+            handle_send_object_prop_list(tx, cmd.params[0], cmd.params[1], cmd.params[2]);
+            break;
         default:
             send_response(MTP_RESP_OPERATION_NOT_SUPPORTED, tx);
             break;
@@ -872,7 +1089,11 @@ static void mtp_worker_task(void* arg) {
 // TinyUSB Custom Class Driver & Descriptor Loader
 // ============================================================================
 
-static void mtp_drv_init(void) {}
+static void mtp_drv_init(void) {
+    if (!s_rx_sem) s_rx_sem = xSemaphoreCreateBinary();
+    if (!s_tx_sem) s_tx_sem = xSemaphoreCreateBinary();
+    if (!s_evt_sem) s_evt_sem = xSemaphoreCreateBinary();
+}
 static bool mtp_drv_deinit(void) { return true; }
 
 static void mtp_drv_reset(uint8_t rhport) {
@@ -1027,11 +1248,14 @@ void usb_mtp_init() {
     if (s_worker_task != nullptr) {
         return;
     }
-    s_rx_sem = xSemaphoreCreateBinary();
-    s_tx_sem = xSemaphoreCreateBinary();
-    s_evt_sem = xSemaphoreCreateBinary();
+    if (!s_rx_sem) s_rx_sem = xSemaphoreCreateBinary();
+    if (!s_tx_sem) s_tx_sem = xSemaphoreCreateBinary();
+    if (!s_evt_sem) s_evt_sem = xSemaphoreCreateBinary();
     xTaskCreatePinnedToCore(mtp_worker_task, "mtp_worker", 8192, nullptr, 4, &s_worker_task, 1);
     ssd_set_mtp_event_callback(usb_mtp_notify_event);
+    if (s_mounted && !s_rx_armed) {
+        request_arm_rx();
+    }
     Serial.println("[MTP] USB MTP responder initialized.");
 }
 
