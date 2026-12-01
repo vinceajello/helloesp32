@@ -1,4 +1,5 @@
 #include "graphics.h"
+#include <esp_heap_caps.h>
 
 #include "../display/display.h"
 
@@ -31,7 +32,14 @@ void display_rounder(lv_disp_drv_t* disp_drv, lv_area_t* area) {
 }
 
 void graphics_init() {
-    buf1 = (lv_color_t*)ps_malloc(buf_size * sizeof(lv_color_t));
+    // Prefer internal SRAM for LVGL draw buffer for much faster rendering
+    buf1 = (lv_color_t*)heap_caps_malloc(buf_size * sizeof(lv_color_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!buf1) {
+        Serial.println("[Graphics] Internal RAM full, falling back to PSRAM for draw buffer");
+        buf1 = (lv_color_t*)ps_malloc(buf_size * sizeof(lv_color_t));
+    } else {
+        Serial.println("[Graphics] Fast internal SRAM allocated for LVGL draw buffer");
+    }
 
     lv_init();
 

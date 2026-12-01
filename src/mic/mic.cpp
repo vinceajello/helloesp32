@@ -71,12 +71,12 @@ bool mic_init(uint32_t sample_rate) {
     // 3. Set default analog PGA gain (+18 dB)
     audio_codec_write_reg(0x16, 0x24);
 
-    // 4. Set ADC digital volume to 0 dB (0xBF)
-    audio_codec_write_reg(0x17, 0xBF);
+    // 4. Set ADC digital volume to +16 dB (0xDF) for clear voice pickup (0xBF = 0 dB)
+    audio_codec_write_reg(0x17, 0xDF);
 
-    // 5. Power up ADC analog & digital blocks (clear bits [5:4] of 0x0D)
+    // 5. Power up ADC analog & digital blocks (clear bits [5:4] of 0x0D) and ensure VMID is enabled (bit 0 = 1)
     uint8_t reg0d = audio_codec_read_reg(0x0D);
-    audio_codec_write_reg(0x0D, reg0d & ~0x30);
+    audio_codec_write_reg(0x0D, (reg0d & ~0x30) | 0x01);
 
     // 6. Ensure analog blocks are powered up
     uint8_t reg0e = audio_codec_read_reg(0x0E);
@@ -125,7 +125,7 @@ bool mic_read(int16_t *buffer, size_t samples_to_read, size_t *samples_read, uin
         return false;
     }
 
-    const size_t CHUNK = 64;
+    const size_t CHUNK = 256;
     int16_t raw_stereo[CHUNK * 2];
     size_t total_read = 0;
 

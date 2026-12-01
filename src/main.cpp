@@ -4,13 +4,14 @@
 
 #include <map>
 
+#include "audio/audio.h"                        // Audio codec (ES8311) and speaker
+#include "buttons/buttons.h"                    // Onboard buttons (BOOT & PWR)
 #include "display/display.h"                    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"                  // Graphics definitions
-#include "audio/audio.h"                        // Audio codec (ES8311) and speaker
 #include "mic/mic.h"                            // Microphone (ES8311 ADC)
-#include "buttons/buttons.h"                    // Onboard buttons (BOOT & PWR)
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
+#include "stt/grokstt.h"                        // Grok Speech-to-Text API
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "wifi/wifi_scan.h"                     // WiFi scanning routines
 
@@ -102,11 +103,25 @@ void setup() {
     boot.step("Connected to WiFi", wifi_ok);
     delay(500);
 
+    // --- INITIALIZE GROK STT ---
+    String GROK_STT_API_KEY = setup_vars["GROK_STT_API_KEY"];
+    String GROK_STT_LANGUAGE = setup_vars["GROK_STT_LANGUAGE"];
+
+    GROK_STT_LANGUAGE = "it";
+    String GROK_STT_MODEL = "grok-voice-transcribe-2.0";
+
+    bool grok_ok = grok_stt_init(GROK_STT_API_KEY, GROK_STT_MODEL, GROK_STT_LANGUAGE);
+    boot.step("Initializing Grok STT", grok_ok);
+    delay(500);
+
     // --- START WIFI SCAN ---
     // wifi_scan_start_async();
 
+    // --- GROK STT TRANSCRIPTION UI WIDGET ---
+    grok_stt_create_ui(screen);
+
     // --- BUTTON VISUAL FEEDBACK WIDGET ---
-    buttons_create_feedback_ui(screen);
+    // buttons_create_feedback_ui(screen);
 }
 
 // =========================================================================
@@ -117,14 +132,16 @@ void loop() {
     // Poll button states
     buttons_update();
 
+    // Grok STT non-blocking engine:
+    // Handles push-to-talk (hold BOOT), real-time recording, background Core 0 HTTPS upload,
+    // and live animated UI without blocking the main loop or freezing the display.
+    grok_stt_update();
+
     // Update on-screen visual feedback when buttons are pressed
-    buttons_update_feedback_ui();
+    // buttons_update_feedback_ui();
 
     // Let LVGL do its work: redraw changed pixels, run animations, and check timers
     lv_timer_handler();
-
-    // Check WiFi scan status and periodically trigger fresh scans
-    // wifi_scan_update();
 
     // Pause for 5 milliseconds so the ESP32's background WiFi/system tasks can breathe
     delay(5);
