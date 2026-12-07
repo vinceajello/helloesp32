@@ -2,7 +2,6 @@
 
 #include <Arduino.h>
 #include <cstdint>
-#include <lvgl.h>
 
 /**
  * @brief Initialize the Google Gemini Live API client.
@@ -46,20 +45,6 @@ bool gemini_live_is_active();
 
 /**
  * @brief Non-blocking update tick. Call this in loop() on every frame.
- * Updates LVGL UI state and handles BOOT button toggle.
+ * Handles BOOT button toggle and drives the pixel face UI (eye color & mouth sound waves).
  */
 void gemini_live_update();
-
-/**
- * @brief Create the on-screen Gemini Live UI card (reusing the STT card layout).
- *
- * @param parent Parent LVGL object (typically `screen`).
- */
-void gemini_live_create_ui(lv_obj_t* parent);
-
-/**
- * @brief Update the body text displayed inside the Gemini Live UI card.
- *
- * @param text Null-terminated text to display.
- */
-void gemini_live_set_ui_text(const char* text);

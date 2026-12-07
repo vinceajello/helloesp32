@@ -1,0 +1,246 @@
+#include "ui/face/ui_face.h"
+
+#include <Arduino.h>
+#include <cmath>
+#include <esp_random.h>
+
+namespace {
+
+// Pixel Eyes geometry
+static const int16_t EYE_WIDTH = 54;
+static const int16_t EYE_HEIGHT = 74;
+static const int16_t EYE_CLOSED_HEIGHT = 8;
+static const int16_t EYE_X_OFFSET = 64;
+static const int16_t EYE_Y_OFFSET = -52;
+
+// Sound-wave Mouth geometry (pixel equalizer bars)
+static const int MOUTH_BAR_COUNT = 9;
+static const int16_t MOUTH_BAR_WIDTH = 12;
+static const int16_t MOUTH_BAR_GAP = 6;
+static const int16_t MOUTH_MAX_HEIGHT = 68;
+static const int16_t MOUTH_MIN_HEIGHT = 6;
+static const int16_t MOUTH_Y_OFFSET = 76;
+
+// Colors
+static const uint32_t COLOR_WHITE = 0xFFFFFF;
+static const uint32_t COLOR_GREEN = 0x00FF88;
+static const uint32_t COLOR_CYAN  = 0x00E5FF;
+static const uint32_t COLOR_RED   = 0xFF5252;
+
+static lv_obj_t* s_eye_left = nullptr;
+static lv_obj_t* s_eye_right = nullptr;
+static lv_obj_t* s_mouth_bars[MOUTH_BAR_COUNT] = {nullptr};
+
+static UiFaceState s_state = UI_FACE_IDLE;
+static UiFaceState s_last_applied_state = UI_FACE_IDLE;
+static float s_mouth_level = 0.0f;
+static float s_smoothed_level = 0.0f;
+static bool s_created = false;
+
+// Blink state machine
+enum BlinkPhase {
+    BLINK_OPEN = 0,
+    BLINK_CLOSING,
+    BLINK_HOLD_CLOSED,
+    BLINK_OPENING
+};
+static BlinkPhase s_blink_phase = BLINK_OPEN;
+static uint32_t s_blink_phase_start = 0;
+static uint32_t s_next_blink_ms = 0;
+static int16_t s_current_eye_h = EYE_HEIGHT;
+static uint32_t s_last_wave_ms = 0;
+static float s_wave_phase = 0.0f;
+
+static uint32_t next_blink_delay() {
+    return 2400 + (esp_random() % 2800);
+}
+
+static uint32_t get_eye_color(UiFaceState state) {
+    switch (state) {
+        case UI_FACE_LISTENING:
+        case UI_FACE_SPEAKING:
+            return COLOR_GREEN;
+        case UI_FACE_CONNECTING:
+            return COLOR_CYAN;
+        case UI_FACE_ERROR:
+            return COLOR_RED;
+        case UI_FACE_IDLE:
+        default:
+            return COLOR_WHITE;
+    }
+}
+
+static lv_obj_t* create_pixel_box(lv_obj_t* parent, int16_t w, int16_t h, int16_t x_ofs, int16_t y_ofs, uint32_t color_hex) {
+    lv_obj_t* obj = lv_obj_create(parent);
+    lv_obj_set_size(obj, w, h);
+    lv_obj_align(obj, LV_ALIGN_CENTER, x_ofs, y_ofs);
+    lv_obj_set_style_bg_color(obj, lv_color_hex(color_hex), 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, 0, 0);
+    lv_obj_set_style_radius(obj, 0, 0);  // Sharp pixel-style corners
+    lv_obj_set_style_pad_all(obj, 0, 0);
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    return obj;
+}
+
+static void set_eyes_height(int16_t h) {
+    if (h == s_current_eye_h) return;
+    s_current_eye_h = h;
+    if (s_eye_left)  lv_obj_set_height(s_eye_left, h);
+    if (s_eye_right) lv_obj_set_height(s_eye_right, h);
+}
+
+static void update_blink(uint32_t now) {
+    const uint32_t CLOSE_MS = 65;
+    const uint32_t HOLD_MS  = 55;
+    const uint32_t OPEN_MS  = 75;
+
+    switch (s_blink_phase) {
+        case BLINK_OPEN:
+            if (now >= s_next_blink_ms) {
+                s_blink_phase = BLINK_CLOSING;
+                s_blink_phase_start = now;
+            }
+            break;
+
+        case BLINK_CLOSING: {
+            uint32_t elapsed = now - s_blink_phase_start;
+            if (elapsed >= CLOSE_MS) {
+                set_eyes_height(EYE_CLOSED_HEIGHT);
+                s_blink_phase = BLINK_HOLD_CLOSED;
+                s_blink_phase_start = now;
+            } else {
+                int16_t h = EYE_HEIGHT - (int16_t)(((EYE_HEIGHT - EYE_CLOSED_HEIGHT) * elapsed) / CLOSE_MS);
+                set_eyes_height(h);
+            }
+            break;
+        }
+
+        case BLINK_HOLD_CLOSED:
+            if (now - s_blink_phase_start >= HOLD_MS) {
+                s_blink_phase = BLINK_OPENING;
+                s_blink_phase_start = now;
+            }
+            break;
+
+        case BLINK_OPENING: {
+            uint32_t elapsed = now - s_blink_phase_start;
+            if (elapsed >= OPEN_MS) {
+                set_eyes_height(EYE_HEIGHT);
+                s_blink_phase = BLINK_OPEN;
+                s_next_blink_ms = now + next_blink_delay();
+            } else {
+                int16_t h = EYE_CLOSED_HEIGHT + (int16_t)(((EYE_HEIGHT - EYE_CLOSED_HEIGHT) * elapsed) / OPEN_MS);
+                set_eyes_height(h);
+            }
+            break;
+        }
+    }
+}
+
+static void update_mouth(uint32_t now) {
+    if (now - s_last_wave_ms < 25) {
+        return;
+    }
+    s_last_wave_ms = now;
+
+    // Smooth audio amplitude envelope
+    float target = (s_state == UI_FACE_SPEAKING) ? s_mouth_level : 0.0f;
+    if (target > s_smoothed_level) {
+        s_smoothed_level = s_smoothed_level * 0.4f + target * 0.6f;  // Fast attack
+    } else {
+        s_smoothed_level = s_smoothed_level * 0.72f + target * 0.28f; // Smooth decay
+    }
+
+    bool show_mouth = (s_state == UI_FACE_SPEAKING) || (s_smoothed_level > 0.02f);
+    if (!show_mouth) {
+        for (int i = 0; i < MOUTH_BAR_COUNT; ++i) {
+            if (s_mouth_bars[i]) {
+                lv_obj_add_flag(s_mouth_bars[i], LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+        return;
+    }
+
+    s_wave_phase += 0.55f;
+    if (s_wave_phase > 62.8318f) s_wave_phase -= 62.8318f;
+
+    // Bell-curve weights so center bars are taller like a mouth
+    const float center = (MOUTH_BAR_COUNT - 1) * 0.5f;
+    for (int i = 0; i < MOUTH_BAR_COUNT; ++i) {
+        if (!s_mouth_bars[i]) continue;
+        lv_obj_clear_flag(s_mouth_bars[i], LV_OBJ_FLAG_HIDDEN);
+
+        float dist = fabsf((float)i - center) / center; // 0 at center, 1 at edges
+        float envelope = 1.0f - 0.65f * (dist * dist);
+        float ripple = 0.55f + 0.45f * sinf(s_wave_phase + (float)i * 0.95f);
+
+        float amp = s_smoothed_level;
+        if (amp < 0.08f && s_state == UI_FACE_SPEAKING) {
+            amp = 0.08f; // Keep subtle mouth line while actively speaking
+        }
+
+        int16_t h = MOUTH_MIN_HEIGHT + (int16_t)(amp * envelope * ripple * (float)(MOUTH_MAX_HEIGHT - MOUTH_MIN_HEIGHT));
+        if (h < MOUTH_MIN_HEIGHT) h = MOUTH_MIN_HEIGHT;
+        if (h > MOUTH_MAX_HEIGHT) h = MOUTH_MAX_HEIGHT;
+
+        lv_obj_set_height(s_mouth_bars[i], h);
+    }
+}
+
+}  // namespace
+
+void ui_face_create(lv_obj_t* parent) {
+    if (parent == nullptr || s_created) {
+        return;
+    }
+
+    lv_obj_set_style_bg_color(parent, lv_color_hex(0x000000), 0);
+    lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(parent, LV_SCROLLBAR_MODE_OFF);
+
+    uint32_t initial_color = get_eye_color(s_state);
+    s_eye_left  = create_pixel_box(parent, EYE_WIDTH, EYE_HEIGHT, -EYE_X_OFFSET, EYE_Y_OFFSET, initial_color);
+    s_eye_right = create_pixel_box(parent, EYE_WIDTH, EYE_HEIGHT,  EYE_X_OFFSET, EYE_Y_OFFSET, initial_color);
+
+    int16_t total_w = MOUTH_BAR_COUNT * MOUTH_BAR_WIDTH + (MOUTH_BAR_COUNT - 1) * MOUTH_BAR_GAP;
+    int16_t start_x = -(total_w / 2) + (MOUTH_BAR_WIDTH / 2);
+
+    for (int i = 0; i < MOUTH_BAR_COUNT; ++i) {
+        int16_t x_ofs = start_x + i * (MOUTH_BAR_WIDTH + MOUTH_BAR_GAP);
+        s_mouth_bars[i] = create_pixel_box(parent, MOUTH_BAR_WIDTH, MOUTH_MIN_HEIGHT, x_ofs, MOUTH_Y_OFFSET, COLOR_WHITE);
+        lv_obj_add_flag(s_mouth_bars[i], LV_OBJ_FLAG_HIDDEN);
+    }
+
+    s_created = true;
+    s_last_applied_state = s_state;
+    s_blink_phase = BLINK_OPEN;
+    s_next_blink_ms = millis() + next_blink_delay();
+}
+
+void ui_face_set_state(UiFaceState state) {
+    s_state = state;
+}
+
+void ui_face_set_mouth_level(float level) {
+    if (level < 0.0f) level = 0.0f;
+    if (level > 1.0f) level = 1.0f;
+    s_mouth_level = level;
+}
+
+void ui_face_update() {
+    if (!s_created) {
+        return;
+    }
+
+    if (s_state != s_last_applied_state) {
+        s_last_applied_state = s_state;
+        uint32_t eye_col = get_eye_color(s_state);
+        if (s_eye_left)  lv_obj_set_style_bg_color(s_eye_left, lv_color_hex(eye_col), 0);
+        if (s_eye_right) lv_obj_set_style_bg_color(s_eye_right, lv_color_hex(eye_col), 0);
+    }
+
+    uint32_t now = millis();
+    update_blink(now);
+    update_mouth(now);
+}

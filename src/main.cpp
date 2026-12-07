@@ -13,6 +13,7 @@
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
+#include "ui/face/ui_face.h"                    // Pixel eyes & sound-wave mouth UI
 #include "wifi/wifi_scan.h"                     // WiFi scanning routines
 
 bool initialized = false;
@@ -118,8 +119,12 @@ void setup() {
     boot.step("Initializing Gemini Live", gemini_ok);
     delay(500);
 
-    // --- GEMINI LIVE UI WIDGET ---
-    gemini_live_create_ui(screen);
+    // --- CLEAR BOOT SCREEN TO PURE BLACK ---
+    lv_obj_clean(screen);
+    set_background_color(lv_color_hex(0x000000));
+
+    // --- PIXEL FACE UI WIDGET (EYES + MOUTH) ---
+    ui_face_create(screen);
 
     // --- BUTTON VISUAL FEEDBACK WIDGET ---
     buttons_create_feedback_ui(screen);
@@ -133,8 +138,11 @@ void loop() {
     // Poll button states
     buttons_update();
 
-    // Gemini Live bidirectional audio & UI updater (non-blocking)
+    // Gemini Live bidirectional audio & state updater (non-blocking)
     gemini_live_update();
+
+    // Update pixel face blinking eyes & sound-wave mouth animation
+    ui_face_update();
 
     // Update on-screen visual feedback when buttons are pressed
     buttons_update_feedback_ui();
