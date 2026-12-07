@@ -27,6 +27,7 @@ std::map<String, String> setup_vars;
 void setup() {
     // Start USB Serial communication so you can print debug text to your PC
     Serial.begin(115200);
+    Serial.setTxTimeoutMs(0);  // Never block when Serial Monitor is closed
 
     // --- Start I2C communication
     Wire.begin(I2C_SDA, I2C_SCL);

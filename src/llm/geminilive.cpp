@@ -20,12 +20,7 @@ static String s_model = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 static String s_voice = "";
 static String s_system_instruction = "";
 
-enum LiveState {
-    LIVE_IDLE = 0,
-    LIVE_CONNECTING,
-    LIVE_ACTIVE,
-    LIVE_ERROR
-};
+enum LiveState { LIVE_IDLE = 0, LIVE_CONNECTING, LIVE_ACTIVE, LIVE_ERROR };
 
 static volatile LiveState s_state = LIVE_IDLE;
 static volatile bool s_stop_requested = false;
@@ -39,10 +34,10 @@ static const uint32_t ECHO_TAIL_COOLDOWN_MS = 350;
 // ============================================================================
 
 static const uint32_t MIC_SAMPLE_RATE = 16000;
-static const size_t MIC_CHUNK_SAMPLES = 256;       // 16ms per DMA read
-static const size_t MIC_SEND_SAMPLES = 1024;       // 64ms per WebSocket frame (2048 bytes PCM)
-static const size_t WS_RX_BUF_SIZE = 256 * 1024;   // 256KB PSRAM buffer for incoming JSON/audio frames
-static const size_t WS_TX_BUF_SIZE = 16 * 1024;    // 16KB PSRAM buffer for outgoing base64 JSON frames
+static const size_t MIC_CHUNK_SAMPLES = 256;      // 16ms per DMA read
+static const size_t MIC_SEND_SAMPLES = 1024;      // 64ms per WebSocket frame (2048 bytes PCM)
+static const size_t WS_RX_BUF_SIZE = 256 * 1024;  // 256KB PSRAM buffer for incoming JSON/audio frames
+static const size_t WS_TX_BUF_SIZE = 16 * 1024;   // 16KB PSRAM buffer for outgoing base64 JSON frames
 static const size_t PCM_DECODE_BUF_SIZE = 64 * 1024;
 
 static uint8_t* s_ws_rx_buf = nullptr;
@@ -53,7 +48,7 @@ static int16_t* s_pcm_resample_buf = nullptr;
 static int16_t* s_mic_accum_buf = nullptr;
 
 // Speaker playback ring buffer (16kHz mono samples in PSRAM)
-static const size_t SPEAKER_RING_CAPACITY = 48000; // 3.0 seconds @ 16kHz
+static const size_t SPEAKER_RING_CAPACITY = 48000;  // 3.0 seconds @ 16kHz
 static int16_t* s_ring_buf = nullptr;
 static volatile size_t s_ring_head = 0;
 static volatile size_t s_ring_tail = 0;
@@ -288,7 +283,7 @@ static bool ws_send_frame(WiFiClientSecure& client, uint8_t opcode, const uint8_
 
     uint8_t header[14];
     size_t hdr_len = 0;
-    header[0] = 0x80 | (opcode & 0x0F); // FIN=1
+    header[0] = 0x80 | (opcode & 0x0F);  // FIN=1
 
     if (len < 126) {
         header[1] = 0x80 | (uint8_t)len;
@@ -299,16 +294,11 @@ static bool ws_send_frame(WiFiClientSecure& client, uint8_t opcode, const uint8_
         header[3] = (uint8_t)(len & 0xFF);
         hdr_len = 4;
     } else {
-        return false; // Frames > 64KB not needed for TX
+        return false;  // Frames > 64KB not needed for TX
     }
 
     uint32_t r = esp_random();
-    uint8_t mask[4] = {
-        (uint8_t)(r & 0xFF),
-        (uint8_t)((r >> 8) & 0xFF),
-        (uint8_t)((r >> 16) & 0xFF),
-        (uint8_t)((r >> 24) & 0xFF)
-    };
+    uint8_t mask[4] = {(uint8_t)(r & 0xFF), (uint8_t)((r >> 8) & 0xFF), (uint8_t)((r >> 16) & 0xFF), (uint8_t)((r >> 24) & 0xFF)};
     memcpy(header + hdr_len, mask, 4);
     hdr_len += 4;
 
@@ -486,13 +476,8 @@ static void handle_gemini_message(const char* json_str, size_t len) {
                             size_t b64_len = strlen(b64);
                             size_t decoded_len = 0;
                             if (b64_len > 0 && s_pcm_decode_buf != nullptr) {
-                                int rc = mbedtls_base64_decode(
-                                    (unsigned char*)s_pcm_decode_buf,
-                                    PCM_DECODE_BUF_SIZE,
-                                    &decoded_len,
-                                    (const unsigned char*)b64,
-                                    b64_len
-                                );
+                                int rc = mbedtls_base64_decode((unsigned char*)s_pcm_decode_buf, PCM_DECODE_BUF_SIZE, &decoded_len,
+                                                               (const unsigned char*)b64, b64_len);
                                 if (rc == 0 && decoded_len >= 2) {
                                     s_ai_speaking = true;
                                     s_last_spk_active_ms = millis();
@@ -654,7 +639,7 @@ static void ws_task_func(void* param) {
                     s_stop_requested = true;
                     break;
                 } else if (opcode == 0x9) {
-                    ws_send_frame(client, 0xA, ctrl, to_read); // PONG
+                    ws_send_frame(client, 0xA, ctrl, to_read);  // PONG
                 }
                 continue;
             }
@@ -705,8 +690,8 @@ static void ws_task_func(void* param) {
             static uint16_t s_interval_peak = 0;
 
             uint32_t now_ms = millis();
-            bool mic_muted = s_ai_speaking || (s_ring_count > 0) ||
-                             (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
+            bool mic_muted =
+                s_ai_speaking || (s_ring_count > 0) || (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
 
             if (mic_muted != was_muted) {
                 was_muted = mic_muted;
@@ -746,13 +731,8 @@ static void ws_task_func(void* param) {
 
                     memcpy(s_ws_tx_buf, prefix, prefix_len);
                     size_t b64_len = 0;
-                    int rc = mbedtls_base64_encode(
-                        (unsigned char*)(s_ws_tx_buf + prefix_len),
-                        WS_TX_BUF_SIZE - prefix_len - suffix_len - 1,
-                        &b64_len,
-                        (const unsigned char*)s_mic_accum_buf,
-                        mic_accum_samples * sizeof(int16_t)
-                    );
+                    int rc = mbedtls_base64_encode((unsigned char*)(s_ws_tx_buf + prefix_len), WS_TX_BUF_SIZE - prefix_len - suffix_len - 1, &b64_len,
+                                                   (const unsigned char*)s_mic_accum_buf, mic_accum_samples * sizeof(int16_t));
                     if (rc == 0) {
                         memcpy(s_ws_tx_buf + prefix_len + b64_len, suffix, suffix_len);
                         size_t msg_len = prefix_len + b64_len + suffix_len;
@@ -766,9 +746,13 @@ static void ws_task_func(void* param) {
 
             if (now_ms - s_last_stat_ms >= 1000) {
                 s_last_stat_ms = now_ms;
-                Serial.printf("[GeminiLive] TX frames=%u, mic_peak=%u, spk_ring=%u, muted=%d\n",
-                              (unsigned)s_tx_frames, (unsigned)s_interval_peak,
+                Serial.printf("[GeminiLive] TX frames=%u, mic_peak=%u, spk_ring=%u, muted=%d\n", (unsigned)s_tx_frames, (unsigned)s_interval_peak,
                               (unsigned)s_ring_count, mic_muted ? 1 : 0);
+                if (!mic_muted) {
+                    char stat_badge[32];
+                    snprintf(stat_badge, sizeof(stat_badge), "LIVE TX:%u P:%u", (unsigned)s_tx_frames, (unsigned)s_interval_peak);
+                    push_ui_update(LIVE_ACTIVE, stat_badge, nullptr);
+                }
                 s_interval_peak = 0;
             }
         } else {
@@ -809,25 +793,21 @@ bool gemini_live_init(const String& api_key, const String& model, const String& 
     s_system_instruction = system_instruction;
 
     // Allocate PSRAM buffers once
-    if (!s_ws_rx_buf)        s_ws_rx_buf = (uint8_t*)ps_malloc(WS_RX_BUF_SIZE);
-    if (!s_ws_tx_buf)        s_ws_tx_buf = (char*)ps_malloc(WS_TX_BUF_SIZE);
-    if (!s_ws_mask_buf)      s_ws_mask_buf = (uint8_t*)ps_malloc(WS_TX_BUF_SIZE);
-    if (!s_pcm_decode_buf)   s_pcm_decode_buf = (int16_t*)ps_malloc(PCM_DECODE_BUF_SIZE);
+    if (!s_ws_rx_buf) s_ws_rx_buf = (uint8_t*)ps_malloc(WS_RX_BUF_SIZE);
+    if (!s_ws_tx_buf) s_ws_tx_buf = (char*)ps_malloc(WS_TX_BUF_SIZE);
+    if (!s_ws_mask_buf) s_ws_mask_buf = (uint8_t*)ps_malloc(WS_TX_BUF_SIZE);
+    if (!s_pcm_decode_buf) s_pcm_decode_buf = (int16_t*)ps_malloc(PCM_DECODE_BUF_SIZE);
     if (!s_pcm_resample_buf) s_pcm_resample_buf = (int16_t*)ps_malloc(PCM_DECODE_BUF_SIZE);
-    if (!s_mic_accum_buf)    s_mic_accum_buf = (int16_t*)ps_malloc(MIC_SEND_SAMPLES * sizeof(int16_t));
-    if (!s_ring_buf)         s_ring_buf = (int16_t*)ps_malloc(SPEAKER_RING_CAPACITY * sizeof(int16_t));
+    if (!s_mic_accum_buf) s_mic_accum_buf = (int16_t*)ps_malloc(MIC_SEND_SAMPLES * sizeof(int16_t));
+    if (!s_ring_buf) s_ring_buf = (int16_t*)ps_malloc(SPEAKER_RING_CAPACITY * sizeof(int16_t));
 
     if (!mic_is_initialized()) {
         mic_init(MIC_SAMPLE_RATE);
     }
 
-    bool alloc_ok = s_ws_rx_buf && s_ws_tx_buf && s_ws_mask_buf &&
-                    s_pcm_decode_buf && s_pcm_resample_buf &&
-                    s_mic_accum_buf && s_ring_buf;
+    bool alloc_ok = s_ws_rx_buf && s_ws_tx_buf && s_ws_mask_buf && s_pcm_decode_buf && s_pcm_resample_buf && s_mic_accum_buf && s_ring_buf;
 
-    Serial.printf("[GeminiLive] Initialized. Model: %s, Key: %s, Buffers: %s\n",
-                  s_model.c_str(),
-                  s_api_key.length() > 0 ? "YES" : "NO",
+    Serial.printf("[GeminiLive] Initialized. Model: %s, Key: %s, Buffers: %s\n", s_model.c_str(), s_api_key.length() > 0 ? "YES" : "NO",
                   alloc_ok ? "OK" : "FAIL");
 
     return (s_api_key.length() > 0) && alloc_ok;
@@ -883,9 +863,7 @@ void gemini_live_toggle() {
     }
 }
 
-bool gemini_live_is_active() {
-    return (s_state == LIVE_CONNECTING || s_state == LIVE_ACTIVE || s_tasks_running);
-}
+bool gemini_live_is_active() { return (s_state == LIVE_CONNECTING || s_state == LIVE_ACTIVE || s_tasks_running); }
 
 void gemini_live_update() {
     // Edge-detect BOOT button press for instant toggle
@@ -919,8 +897,8 @@ void gemini_live_create_ui(lv_obj_t* parent) {
 
     // Reused card layout docked above the bottom button bar
     s_panel = lv_obj_create(parent);
-    lv_obj_set_size(s_panel, 350, 115);
-    lv_obj_align(s_panel, LV_ALIGN_BOTTOM_MID, 0, -80);
+    lv_obj_set_size(s_panel, 350, 90);
+    lv_obj_align(s_panel, LV_ALIGN_BOTTOM_MID, 0, -20);
     lv_obj_set_style_bg_color(s_panel, lv_color_hex(0x12131A), 0);
     lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(s_panel, lv_color_hex(0x282D3F), 0);
