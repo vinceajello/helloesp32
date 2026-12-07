@@ -10,6 +10,7 @@
 #include "graphics/graphics.h"                  // Graphics definitions
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "mic/mic.h"                            // Microphone (ES8311 ADC)
+#include "pix/pix.h"                            // Pix agent system prompt
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
@@ -115,7 +116,7 @@ void setup() {
     delay(500);
 
     // --- INITIALIZE GEMINI LIVE ---
-    bool gemini_ok = gemini_live_init(GEMINI_API_KEY, GEMINI_LIVE_MODEL, GEMINI_LIVE_VOICE);
+    bool gemini_ok = gemini_live_init(GEMINI_API_KEY, GEMINI_LIVE_MODEL, GEMINI_LIVE_VOICE, PIX_SYSTEM_PROMPT);
     boot.step("Initializing Gemini Live", gemini_ok);
     delay(500);
 
