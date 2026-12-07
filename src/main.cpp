@@ -18,6 +18,9 @@
 bool initialized = false;
 String WIFI_SSID = String("");
 String WIFI_PASSWORD = String("");
+String GEMINI_API_KEY = String("");
+String GEMINI_LIVE_MODEL = String("");
+String GEMINI_LIVE_VOICE = String("");
 
 std::map<String, String> setup_vars;
 
@@ -91,6 +94,9 @@ void setup() {
 
     WIFI_SSID = setup_vars["SSID"];
     WIFI_PASSWORD = setup_vars["PASSWORD"];
+    GEMINI_API_KEY = "";
+    GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+    GEMINI_LIVE_VOICE = "Zephyr";  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
 
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
@@ -104,31 +110,15 @@ void setup() {
     delay(500);
 
     // --- INITIALIZE GEMINI LIVE ---
-    // String GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
-    // if (GEMINI_API_KEY.length() == 0) {
-    //     GEMINI_API_KEY = setup_vars["GOOGLE_API_KEY"];
-    // }
-    // String GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
-    // if (GEMINI_LIVE_MODEL.length() == 0) {
-    //     GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
-    // }
-
-    String GEMINI_API_KEY = "";
-    String GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
-    String GEMINI_LIVE_VOICE = "Zephyr";  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
-
     bool gemini_ok = gemini_live_init(GEMINI_API_KEY, GEMINI_LIVE_MODEL, GEMINI_LIVE_VOICE);
     boot.step("Initializing Gemini Live", gemini_ok);
     delay(500);
-
-    // --- START WIFI SCAN ---
-    // wifi_scan_start_async();
 
     // --- GEMINI LIVE UI WIDGET ---
     gemini_live_create_ui(screen);
 
     // --- BUTTON VISUAL FEEDBACK WIDGET ---
-    // buttons_create_feedback_ui(screen);
+    buttons_create_feedback_ui(screen);
 }
 
 // =========================================================================
@@ -143,7 +133,7 @@ void loop() {
     gemini_live_update();
 
     // Update on-screen visual feedback when buttons are pressed
-    // buttons_update_feedback_ui();
+    buttons_update_feedback_ui();
 
     // Let LVGL do its work: redraw changed pixels, run animations, and check timers
     lv_timer_handler();

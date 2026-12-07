@@ -1,6 +1,7 @@
 #include "buttons.h"
 
 #include <Arduino.h>
+
 #include "pmu/pmu.h"
 
 namespace {
@@ -22,12 +23,19 @@ static uint32_t s_pwr_last_poll = 0;
 static uint32_t s_pwr_press_start = 0;
 static button_callback_t s_pwr_callback = nullptr;
 
-// UI feedback elements
-static lv_obj_t* s_panel = nullptr;
+// UI feedback elements (two plain green tabs attached to right screen edge)
+static const int16_t BTN_TAB_WIDTH = 10;    // Visible width from right edge (px)
+static const int16_t BTN_TAB_RADIUS = 8;    // Left-corner radius (px)
+static const int16_t BTN_PWR_HEIGHT = 50;   // Adjust height for physical PWR button
+static const int16_t BTN_PWR_Y = 340;       // Adjust Y position from top edge
+static const int16_t BTN_BOOT_HEIGHT = 50;  // Adjust height for physical BOOT button
+static const int16_t BTN_BOOT_Y = 70;       // Adjust Y position from top edge
+
+static const uint32_t BTN_COLOR_IDLE = 0x000000;     // Black
+static const uint32_t BTN_COLOR_PRESSED = 0x00C853;  // Plain green
+
 static lv_obj_t* s_btn_boot = nullptr;
-static lv_obj_t* s_label_boot = nullptr;
 static lv_obj_t* s_btn_pwr = nullptr;
-static lv_obj_t* s_label_pwr = nullptr;
 static bool s_ui_created = false;
 static bool s_last_ui_boot_pressed = false;
 static bool s_last_ui_pwr_pressed = false;
@@ -42,12 +50,8 @@ bool buttons_init() {
     s_boot_last_change = millis();
 
     // 2. Enable AXP2101 PMU Power Key (PEK) interrupts
-    PMU.enableIRQ(
-        XPOWERS_AXP2101_PKEY_SHORT_IRQ |
-        XPOWERS_AXP2101_PKEY_LONG_IRQ |
-        XPOWERS_AXP2101_PKEY_POSITIVE_IRQ |
-        XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ
-    );
+    PMU.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ | XPOWERS_AXP2101_PKEY_POSITIVE_IRQ |
+                  XPOWERS_AXP2101_PKEY_NEGATIVE_IRQ);
     PMU.clearIrqStatus();
 
     s_pwr_last_poll = millis();
@@ -105,9 +109,7 @@ void buttons_update() {
     }
 }
 
-bool button_boot_is_pressed() {
-    return s_boot_pressed;
-}
+bool button_boot_is_pressed() { return s_boot_pressed; }
 
 bool button_boot_was_clicked() {
     bool clicked = s_boot_clicked;
@@ -115,9 +117,7 @@ bool button_boot_was_clicked() {
     return clicked;
 }
 
-bool button_pwr_is_pressed() {
-    return s_pwr_pressed;
-}
+bool button_pwr_is_pressed() { return s_pwr_pressed; }
 
 bool button_pwr_was_clicked() {
     bool clicked = s_pwr_clicked;
@@ -125,12 +125,22 @@ bool button_pwr_was_clicked() {
     return clicked;
 }
 
-void button_boot_attach_click(button_callback_t callback) {
-    s_boot_callback = callback;
-}
+void button_boot_attach_click(button_callback_t callback) { s_boot_callback = callback; }
 
-void button_pwr_attach_click(button_callback_t callback) {
-    s_pwr_callback = callback;
+void button_pwr_attach_click(button_callback_t callback) { s_pwr_callback = callback; }
+
+static lv_obj_t* create_right_edge_tab(lv_obj_t* parent, int16_t height, int16_t y_offset) {
+    lv_obj_t* tab = lv_obj_create(parent);
+    // Add BTN_TAB_RADIUS to width and shift right by BTN_TAB_RADIUS so only the left corners are rounded
+    lv_obj_set_size(tab, BTN_TAB_WIDTH + BTN_TAB_RADIUS, height);
+    lv_obj_align(tab, LV_ALIGN_TOP_RIGHT, BTN_TAB_RADIUS, y_offset);
+    lv_obj_set_style_bg_color(tab, lv_color_hex(BTN_COLOR_IDLE), 0);
+    lv_obj_set_style_bg_opa(tab, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(tab, 0, 0);
+    lv_obj_set_style_radius(tab, BTN_TAB_RADIUS, 0);
+    lv_obj_set_style_pad_all(tab, 0, 0);
+    lv_obj_clear_flag(tab, LV_OBJ_FLAG_SCROLLABLE);
+    return tab;
 }
 
 void buttons_create_feedback_ui(lv_obj_t* parent) {
@@ -138,47 +148,8 @@ void buttons_create_feedback_ui(lv_obj_t* parent) {
         return;
     }
 
-    // Main background card docked at the bottom of the display
-    s_panel = lv_obj_create(parent);
-    lv_obj_set_size(s_panel, 350, 64);
-    lv_obj_align(s_panel, LV_ALIGN_BOTTOM_MID, 0, -8);
-    lv_obj_set_style_bg_color(s_panel, lv_color_hex(0x181820), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_panel, lv_color_hex(0x2E2E3E), 0);
-    lv_obj_set_style_border_width(s_panel, 2, 0);
-    lv_obj_set_style_radius(s_panel, 14, 0);
-    lv_obj_set_style_pad_all(s_panel, 6, 0);
-    lv_obj_clear_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
-
-    // --- BOOT Button Pill ---
-    s_btn_boot = lv_obj_create(s_panel);
-    lv_obj_set_size(s_btn_boot, 160, 48);
-    lv_obj_align(s_btn_boot, LV_ALIGN_LEFT_MID, 2, 0);
-    lv_obj_set_style_bg_color(s_btn_boot, lv_color_hex(0x242432), 0);
-    lv_obj_set_style_border_color(s_btn_boot, lv_color_hex(0x38384C), 0);
-    lv_obj_set_style_border_width(s_btn_boot, 1, 0);
-    lv_obj_set_style_radius(s_btn_boot, 10, 0);
-    lv_obj_clear_flag(s_btn_boot, LV_OBJ_FLAG_SCROLLABLE);
-
-    s_label_boot = lv_label_create(s_btn_boot);
-    lv_label_set_text(s_label_boot, "BOOT: Idle");
-    lv_obj_set_style_text_color(s_label_boot, lv_color_hex(0x9999AA), 0);
-    lv_obj_center(s_label_boot);
-
-    // --- PWR Button Pill ---
-    s_btn_pwr = lv_obj_create(s_panel);
-    lv_obj_set_size(s_btn_pwr, 160, 48);
-    lv_obj_align(s_btn_pwr, LV_ALIGN_RIGHT_MID, -2, 0);
-    lv_obj_set_style_bg_color(s_btn_pwr, lv_color_hex(0x242432), 0);
-    lv_obj_set_style_border_color(s_btn_pwr, lv_color_hex(0x38384C), 0);
-    lv_obj_set_style_border_width(s_btn_pwr, 1, 0);
-    lv_obj_set_style_radius(s_btn_pwr, 10, 0);
-    lv_obj_clear_flag(s_btn_pwr, LV_OBJ_FLAG_SCROLLABLE);
-
-    s_label_pwr = lv_label_create(s_btn_pwr);
-    lv_label_set_text(s_label_pwr, "PWR: Idle");
-    lv_obj_set_style_text_color(s_label_pwr, lv_color_hex(0x9999AA), 0);
-    lv_obj_center(s_label_pwr);
+    s_btn_pwr = create_right_edge_tab(parent, BTN_PWR_HEIGHT, BTN_PWR_Y);
+    s_btn_boot = create_right_edge_tab(parent, BTN_BOOT_HEIGHT, BTN_BOOT_Y);
 
     s_ui_created = true;
     s_last_ui_boot_pressed = false;
@@ -193,35 +164,13 @@ void buttons_update_feedback_ui() {
     bool boot_pressed = s_boot_pressed;
     bool pwr_pressed = s_pwr_pressed;
 
-    // Update BOOT pill appearance on state change
     if (boot_pressed != s_last_ui_boot_pressed) {
         s_last_ui_boot_pressed = boot_pressed;
-        if (boot_pressed) {
-            lv_obj_set_style_bg_color(s_btn_boot, lv_color_hex(0x00E5FF), 0);  // Cyan
-            lv_obj_set_style_border_color(s_btn_boot, lv_color_hex(0x80F2FF), 0);
-            lv_label_set_text(s_label_boot, "BOOT: Pressed!");
-            lv_obj_set_style_text_color(s_label_boot, lv_color_hex(0x000000), 0);
-        } else {
-            lv_obj_set_style_bg_color(s_btn_boot, lv_color_hex(0x242432), 0);
-            lv_obj_set_style_border_color(s_btn_boot, lv_color_hex(0x38384C), 0);
-            lv_label_set_text(s_label_boot, "BOOT: Idle");
-            lv_obj_set_style_text_color(s_label_boot, lv_color_hex(0x9999AA), 0);
-        }
+        lv_obj_set_style_bg_color(s_btn_boot, lv_color_hex(boot_pressed ? BTN_COLOR_PRESSED : BTN_COLOR_IDLE), 0);
     }
 
-    // Update PWR pill appearance on state change
     if (pwr_pressed != s_last_ui_pwr_pressed) {
         s_last_ui_pwr_pressed = pwr_pressed;
-        if (pwr_pressed) {
-            lv_obj_set_style_bg_color(s_btn_pwr, lv_color_hex(0xFF9100), 0);  // Bright Amber / Orange
-            lv_obj_set_style_border_color(s_btn_pwr, lv_color_hex(0xFFC400), 0);
-            lv_label_set_text(s_label_pwr, "PWR: Pressed!");
-            lv_obj_set_style_text_color(s_label_pwr, lv_color_hex(0x000000), 0);
-        } else {
-            lv_obj_set_style_bg_color(s_btn_pwr, lv_color_hex(0x242432), 0);
-            lv_obj_set_style_border_color(s_btn_pwr, lv_color_hex(0x38384C), 0);
-            lv_label_set_text(s_label_pwr, "PWR: Idle");
-            lv_obj_set_style_text_color(s_label_pwr, lv_color_hex(0x9999AA), 0);
-        }
+        lv_obj_set_style_bg_color(s_btn_pwr, lv_color_hex(pwr_pressed ? BTN_COLOR_PRESSED : BTN_COLOR_IDLE), 0);
     }
 }
