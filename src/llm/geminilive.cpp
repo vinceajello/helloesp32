@@ -10,6 +10,7 @@
 #include "audio/audio.h"
 #include "buttons/buttons.h"
 #include "mic/mic.h"
+#include "tools/memory_tools.h"
 #include "ui/face/ui_face.h"
 
 // ============================================================================
@@ -39,7 +40,7 @@ static const uint32_t MIC_SAMPLE_RATE = 16000;
 static const size_t MIC_CHUNK_SAMPLES = 256;      // 16ms per DMA read
 static const size_t MIC_SEND_SAMPLES = 512;       // 32ms per WebSocket frame (low-latency streaming)
 static const size_t WS_RX_BUF_SIZE = 256 * 1024;  // 256KB PSRAM buffer for incoming JSON/audio frames
-static const size_t WS_TX_BUF_SIZE = 8 * 1024;    // 8KB PSRAM buffer for outgoing base64 JSON frames
+static const size_t WS_TX_BUF_SIZE = 24 * 1024;   // 24KB PSRAM buffer for setup, toolResponse & audio frames
 static const size_t PCM_DECODE_BUF_SIZE = 64 * 1024;
 
 static uint8_t* s_ws_rx_buf = nullptr;
@@ -371,7 +372,7 @@ static bool ws_connect(WiFiClientSecure& client, const char* host, uint16_t port
 // Gemini Live JSON Protocol Handlers
 // ============================================================================
 
-static void handle_gemini_message(const char* json_str, size_t len) {
+static void handle_gemini_message(WiFiClientSecure& client, const char* json_str, size_t len) {
     cJSON* root = cJSON_ParseWithLength(json_str, len);
     if (!root) {
         return;
@@ -382,6 +383,46 @@ static void handle_gemini_message(const char* json_str, size_t len) {
         s_state = LIVE_ACTIVE;
         Serial.println("[GeminiLive] Session ready (setupComplete)");
         audio_beep(1800, 25);
+    }
+
+    // Handle Tool Calls from Gemini (read_memory / write_memory)
+    cJSON* tool_call = cJSON_GetObjectItem(root, "toolCall");
+    if (tool_call && cJSON_IsObject(tool_call)) {
+        cJSON* fn_calls = cJSON_GetObjectItem(tool_call, "functionCalls");
+        if (fn_calls && cJSON_IsArray(fn_calls)) {
+            cJSON* resp_root = cJSON_CreateObject();
+            cJSON* tool_resp = cJSON_AddObjectToObject(resp_root, "toolResponse");
+            cJSON* fn_resps = cJSON_AddArrayToObject(tool_resp, "functionResponses");
+
+            int count = cJSON_GetArraySize(fn_calls);
+            for (int i = 0; i < count; ++i) {
+                cJSON* fc = cJSON_GetArrayItem(fn_calls, i);
+                if (!fc) continue;
+                cJSON* id_obj = cJSON_GetObjectItem(fc, "id");
+                cJSON* name_obj = cJSON_GetObjectItem(fc, "name");
+                cJSON* args_obj = cJSON_GetObjectItem(fc, "args");
+
+                const char* call_id = (id_obj && cJSON_IsString(id_obj)) ? id_obj->valuestring : "";
+                const char* fn_name = (name_obj && cJSON_IsString(name_obj)) ? name_obj->valuestring : "";
+
+                Serial.printf("[GeminiLive] ToolCall: %s (id=%s)\n", fn_name, call_id);
+                String result = memory_tools_execute(fn_name, args_obj);
+
+                cJSON* resp_item = cJSON_CreateObject();
+                cJSON_AddStringToObject(resp_item, "id", call_id);
+                cJSON_AddStringToObject(resp_item, "name", fn_name);
+                cJSON* resp_payload = cJSON_AddObjectToObject(resp_item, "response");
+                cJSON_AddStringToObject(resp_payload, "result", result.c_str());
+                cJSON_AddItemToArray(fn_resps, resp_item);
+            }
+
+            char* resp_json = cJSON_PrintUnformatted(resp_root);
+            cJSON_Delete(resp_root);
+            if (resp_json) {
+                ws_send_frame(client, 0x1, (const uint8_t*)resp_json, strlen(resp_json));
+                cJSON_free(resp_json);
+            }
+        }
     }
 
     cJSON* server_content = cJSON_GetObjectItem(root, "serverContent");
@@ -494,13 +535,25 @@ static void ws_task_func(void* param) {
     cJSON_AddNumberToObject(aad, "prefixPaddingMs", 120);
     cJSON_AddNumberToObject(aad, "silenceDurationMs", 320);
 
-    if (s_system_instruction.length() > 0) {
-        cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
-        cJSON* parts = cJSON_AddArrayToObject(sys_inst, "parts");
-        cJSON* p = cJSON_CreateObject();
-        cJSON_AddStringToObject(p, "text", s_system_instruction.c_str());
-        cJSON_AddItemToArray(parts, p);
+    // Inject persistent memory (/setup/memory.txt) into systemInstruction on every conversation start
+    String mem_text = read_memory();
+    String full_instruction = s_system_instruction;
+    if (full_instruction.length() > 0) {
+        full_instruction += "\n\n";
     }
+    full_instruction += "[Persistent Memory (/setup/memory.txt)]:\n";
+    full_instruction += (mem_text.length() > 0) ? mem_text : "(empty)";
+    full_instruction += "\n\nYou have two tools: read_memory and write_memory. "
+                        "Use write_memory autonomously whenever the user shares important facts, preferences, or asks you to remember something.";
+
+    cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
+    cJSON* parts = cJSON_AddArrayToObject(sys_inst, "parts");
+    cJSON* p = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "text", full_instruction.c_str());
+    cJSON_AddItemToArray(parts, p);
+
+    // Register read_memory and write_memory tools
+    memory_tools_add_declarations(setup);
 
     char* setup_json = cJSON_PrintUnformatted(setup_root);
     cJSON_Delete(setup_root);
@@ -601,7 +654,7 @@ static void ws_task_func(void* param) {
 
             if (fin && (rx_msg_opcode == 0x1 || rx_msg_opcode == 0x2) && rx_accum_len > 0) {
                 s_ws_rx_buf[rx_accum_len] = '\0';
-                handle_gemini_message((const char*)s_ws_rx_buf, rx_accum_len);
+                handle_gemini_message(client, (const char*)s_ws_rx_buf, rx_accum_len);
                 rx_accum_len = 0;
             }
         }

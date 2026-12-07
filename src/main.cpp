@@ -13,6 +13,7 @@
 #include "pix/pix.h"                            // Pix agent system prompt
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
+#include "tools/memory_tools.h"                 // Persistent memory tools (read_memory / write_memory)
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "ui/face/ui_face.h"                    // Pixel eyes & sound-wave mouth UI
 #include "wifi/wifi_scan.h"                     // WiFi scanning routines
@@ -79,6 +80,11 @@ void setup() {
     bool ssd_ok = ssd_init();
     boot.step("Initializing SSD", ssd_ok);
     delay(500);
+
+    // --- INITIALIZE PERSISTENT MEMORY (/setup/memory.txt) ---
+    bool mem_ok = ssd_ok && memory_tools_init();
+    boot.step("Initializing Memory", mem_ok);
+    delay(300);
 
     // --- LOAD SETUP VARIABLES ---
     bool setup_ok = ssd_ok && ssd_read_setup_variables(setup_vars);
