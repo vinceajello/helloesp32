@@ -29,7 +29,7 @@ static volatile bool s_setup_complete = false;
 static volatile bool s_ai_speaking = false;
 static volatile uint32_t s_last_spk_active_ms = 0;
 static volatile float s_output_level = 0.0f;
-static const uint32_t ECHO_TAIL_COOLDOWN_MS = 350;
+static const uint32_t ECHO_TAIL_COOLDOWN_MS = 220;  // Tight echo tail for faster turn-taking
 
 // ============================================================================
 // PSRAM Buffers & Audio Ring Buffer (16kHz Mono Playback)
@@ -37,9 +37,9 @@ static const uint32_t ECHO_TAIL_COOLDOWN_MS = 350;
 
 static const uint32_t MIC_SAMPLE_RATE = 16000;
 static const size_t MIC_CHUNK_SAMPLES = 256;      // 16ms per DMA read
-static const size_t MIC_SEND_SAMPLES = 1024;      // 64ms per WebSocket frame (2048 bytes PCM)
+static const size_t MIC_SEND_SAMPLES = 512;       // 32ms per WebSocket frame (low-latency streaming)
 static const size_t WS_RX_BUF_SIZE = 256 * 1024;  // 256KB PSRAM buffer for incoming JSON/audio frames
-static const size_t WS_TX_BUF_SIZE = 16 * 1024;   // 16KB PSRAM buffer for outgoing base64 JSON frames
+static const size_t WS_TX_BUF_SIZE = 8 * 1024;    // 8KB PSRAM buffer for outgoing base64 JSON frames
 static const size_t PCM_DECODE_BUF_SIZE = 64 * 1024;
 
 static uint8_t* s_ws_rx_buf = nullptr;
@@ -57,9 +57,11 @@ static volatile size_t s_ring_tail = 0;
 static volatile size_t s_ring_count = 0;
 static portMUX_TYPE s_ring_mux = portMUX_INITIALIZER_UNLOCKED;
 
-// 24kHz -> 16kHz (3:2) resampler state across chunks
-static int16_t s_resamp_rem[2] = {0, 0};
-static uint8_t s_resamp_rem_count = 0;
+// 24kHz -> 16kHz fast nearest-neighbor decimator + robotic DSP state
+static uint8_t s_decim_phase = 0;
+static uint16_t s_robot_phase = 0;
+static int16_t s_hold_sample = 0;
+static bool s_hold_toggle = false;
 
 // Background Tasks
 static TaskHandle_t s_ws_task = nullptr;
@@ -68,7 +70,7 @@ static volatile bool s_tasks_running = false;
 static bool s_boot_btn_prev = false;
 
 // ============================================================================
-// Speaker Ring Buffer & 24kHz -> 16kHz Resampler
+// Speaker Ring Buffer & Fast Robotic Audio Degradation (24kHz -> 16kHz -> 8kHz S&H)
 // ============================================================================
 
 static void ring_clear() {
@@ -76,7 +78,10 @@ static void ring_clear() {
     s_ring_head = 0;
     s_ring_tail = 0;
     s_ring_count = 0;
-    s_resamp_rem_count = 0;
+    s_decim_phase = 0;
+    s_robot_phase = 0;
+    s_hold_sample = 0;
+    s_hold_toggle = false;
     portEXIT_CRITICAL(&s_ring_mux);
     s_output_level = 0.0f;
 }
@@ -108,33 +113,52 @@ static size_t ring_pop(int16_t* out, size_t max_count) {
     return to_read;
 }
 
-// Fast exact 3:2 downsampler (24kHz -> 16kHz) using linear interpolation
+/**
+ * @brief Ultra-fast integer-only 24kHz -> 16kHz decimation with robotic degradation:
+ *  1. Zero-order 3:2 decimation (skips every 3rd sample, zero interpolation math).
+ *  2. 2x sample-and-hold (8kHz effective bandwidth for retro-droid texture & half DSP cost).
+ *  3. Subtle 85Hz integer triangle ring-modulation + 9-bit quantization for crisp robotic voice.
+ */
 static void push_24k_pcm_to_speaker(const int16_t* pcm24k, size_t num_samples) {
     if (num_samples == 0 || s_pcm_resample_buf == nullptr) return;
 
     size_t out_idx = 0;
-    size_t in_idx = 0;
+    for (size_t i = 0; i < num_samples; ++i) {
+        // 3:2 nearest-neighbor decimation: keep phase 0 and 1, drop phase 2
+        if (s_decim_phase == 2) {
+            s_decim_phase = 0;
+            continue;
+        }
+        s_decim_phase++;
 
-    if (s_resamp_rem_count == 1 && num_samples >= 2) {
-        s_pcm_resample_buf[out_idx++] = s_resamp_rem[0];
-        s_pcm_resample_buf[out_idx++] = (int16_t)(((int32_t)pcm24k[0] + (int32_t)pcm24k[1]) >> 1);
-        in_idx = 2;
-        s_resamp_rem_count = 0;
-    } else if (s_resamp_rem_count == 2 && num_samples >= 1) {
-        s_pcm_resample_buf[out_idx++] = s_resamp_rem[0];
-        s_pcm_resample_buf[out_idx++] = (int16_t)(((int32_t)s_resamp_rem[1] + (int32_t)pcm24k[0]) >> 1);
-        in_idx = 1;
-        s_resamp_rem_count = 0;
-    }
+        int16_t sample;
+        if (!s_hold_toggle) {
+            // Compute robotic modulation only on even samples (half CPU work!)
+            int32_t s = pcm24k[i];
 
-    while (in_idx + 3 <= num_samples) {
-        s_pcm_resample_buf[out_idx++] = pcm24k[in_idx];
-        s_pcm_resample_buf[out_idx++] = (int16_t)(((int32_t)pcm24k[in_idx + 1] + (int32_t)pcm24k[in_idx + 2]) >> 1);
-        in_idx += 3;
-    }
+            // Fast 85Hz triangle carrier (period = 188 samples @ 16kHz -> 94 half-period)
+            // Modulates gain smoothly between ~72% and 100% (range 92..128 / 128)
+            uint16_t p = s_robot_phase;
+            s_robot_phase = (p + 2 >= 188) ? 0 : (p + 2);
+            int32_t tri = (p < 94) ? p : (188 - p);  // 0..94
+            int32_t mod = 92 + ((tri * 36) / 94);    // 92..128
 
-    while (in_idx < num_samples && s_resamp_rem_count < 2) {
-        s_resamp_rem[s_resamp_rem_count++] = pcm24k[in_idx++];
+            s = (s * mod) >> 7;
+
+            // Light 9-bit bit-crush for clean digital robotic crispness
+            s &= ~0x007F;
+            if (s > 32767) s = 32767;
+            else if (s < -32768) s = -32768;
+
+            s_hold_sample = (int16_t)s;
+            sample = s_hold_sample;
+        } else {
+            // Sample-and-hold repeat (8kHz lo-fi droid character)
+            sample = s_hold_sample;
+        }
+        s_hold_toggle = !s_hold_toggle;
+
+        s_pcm_resample_buf[out_idx++] = sample;
     }
 
     if (out_idx > 0) {
@@ -143,7 +167,7 @@ static void push_24k_pcm_to_speaker(const int16_t* pcm24k, size_t num_samples) {
 }
 
 static void speaker_task_func(void* param) {
-    const size_t BLOCK = 128;
+    const size_t BLOCK = 64;  // 4ms block @ 16kHz for minimal playback latency
     int16_t mono[BLOCK];
     int16_t stereo[BLOCK * 2];
     bool was_playing = false;
@@ -164,24 +188,23 @@ static void speaker_task_func(void* param) {
                 stereo[i * 2] = sample;
                 stereo[i * 2 + 1] = sample;
             }
-            // Normalize amplitude into [0.0f, 1.0f] for the sound-wave mouth animation
-            float lvl = (float)(sum_abs / got) / 10000.0f;
+            float lvl = (float)(sum_abs / got) / 9500.0f;
             if (lvl > 1.0f) lvl = 1.0f;
             s_output_level = lvl;
 
             size_t written = 0;
-            i2s_channel_write(tx_chan, stereo, got * sizeof(int16_t) * 2, &written, pdMS_TO_TICKS(50));
+            i2s_channel_write(tx_chan, stereo, got * sizeof(int16_t) * 2, &written, pdMS_TO_TICKS(30));
             s_last_spk_active_ms = millis();
         } else {
             s_output_level = 0.0f;
             if (was_playing && tx_chan != nullptr) {
                 memset(stereo, 0, sizeof(stereo));
                 size_t written = 0;
-                i2s_channel_write(tx_chan, stereo, sizeof(stereo), &written, pdMS_TO_TICKS(20));
+                i2s_channel_write(tx_chan, stereo, sizeof(stereo), &written, pdMS_TO_TICKS(10));
                 s_last_spk_active_ms = millis();
                 was_playing = false;
             }
-            vTaskDelay(pdMS_TO_TICKS(4));
+            vTaskDelay(pdMS_TO_TICKS(1));  // 1ms wakeup for instant playback start
         }
     }
 
@@ -193,6 +216,32 @@ static void speaker_task_func(void* param) {
 // ============================================================================
 // Lightweight RFC6455 WebSocket Client over WiFiClientSecure
 // ============================================================================
+
+static bool ws_read_line(WiFiClientSecure& client, char* buf, size_t max_len, uint32_t timeout_ms) {
+    size_t pos = 0;
+    uint32_t start = millis();
+    while (millis() - start < timeout_ms) {
+        if (s_stop_requested) return false;
+        int avail = client.available();
+        if (avail > 0) {
+            int c = client.read();
+            if (c < 0) continue;
+            if (c == '\n') {
+                if (pos > 0 && buf[pos - 1] == '\r') pos--;
+                buf[pos] = '\0';
+                return true;
+            }
+            if (pos < max_len - 1) {
+                buf[pos++] = (char)c;
+            }
+        } else {
+            if (!client.connected()) break;
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+    buf[pos] = '\0';
+    return (pos > 0);
+}
 
 static bool ws_read_exact(WiFiClientSecure& client, uint8_t* dst, size_t len, uint32_t timeout_ms) {
     size_t got = 0;
@@ -269,17 +318,16 @@ static bool ws_connect(WiFiClientSecure& client, const char* host, uint16_t port
         return false;
     }
 
-    Serial.printf("[GeminiLive] Connecting TLS to %s:%u...\n", host, port);
+    uint32_t t0 = millis();
     client.setInsecure();
     client.setNoDelay(true);
-    client.setTimeout(8);
+    client.setTimeout(5);
 
-    if (!client.connect(host, port, 8000)) {
+    if (!client.connect(host, port, 6000)) {
         Serial.println("[GeminiLive] TLS connect failed");
         return false;
     }
 
-    Serial.println("[GeminiLive] TLS connected, sending WebSocket upgrade...");
     uint8_t rand_bytes[16];
     for (int i = 0; i < 16; i += 4) {
         uint32_t r = esp_random();
@@ -292,48 +340,30 @@ static bool ws_connect(WiFiClientSecure& client, const char* host, uint16_t port
 
     client.print("GET ");
     client.print(path);
-    client.print(" HTTP/1.1\r\n");
-    client.print("Host: ");
+    client.print(" HTTP/1.1\r\nHost: ");
     client.print(host);
-    client.print("\r\n");
-    client.print("Upgrade: websocket\r\n");
-    client.print("Connection: Upgrade\r\n");
-    client.print("Sec-WebSocket-Key: ");
+    client.print("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
     client.print(ws_key);
-    client.print("\r\n");
-    client.print("Sec-WebSocket-Version: 13\r\n\r\n");
+    client.print("\r\nSec-WebSocket-Version: 13\r\n\r\n");
     client.flush();
 
-    uint32_t start = millis();
-    while (!client.available() && client.connected() && (millis() - start < 6000)) {
-        if (s_stop_requested) {
-            client.stop();
-            return false;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    if (!client.available()) {
+    char line[256];
+    if (!ws_read_line(client, line, sizeof(line), 5000)) {
         Serial.println("[GeminiLive] Handshake timeout");
         client.stop();
         return false;
     }
-
-    String status = client.readStringUntil('\n');
-    status.trim();
-    if (status.indexOf("101") < 0) {
-        Serial.printf("[GeminiLive] WebSocket upgrade failed: %s\n", status.c_str());
+    if (strstr(line, "101") == nullptr) {
+        Serial.printf("[GeminiLive] WebSocket upgrade failed: %s\n", line);
         client.stop();
         return false;
     }
 
-    uint32_t hdr_start = millis();
-    while (client.connected() && (millis() - hdr_start < 3000)) {
-        String line = client.readStringUntil('\n');
-        line.trim();
-        if (line.length() == 0) break;
+    while (ws_read_line(client, line, sizeof(line), 2000)) {
+        if (line[0] == '\0') break;
     }
 
-    Serial.println("[GeminiLive] WebSocket connected (101 Switching Protocols)");
+    Serial.printf("[GeminiLive] WebSocket ready in %u ms\n", (unsigned)(millis() - t0));
     return true;
 }
 
@@ -344,42 +374,23 @@ static bool ws_connect(WiFiClientSecure& client, const char* host, uint16_t port
 static void handle_gemini_message(const char* json_str, size_t len) {
     cJSON* root = cJSON_ParseWithLength(json_str, len);
     if (!root) {
-        Serial.println("[GeminiLive] Warning: failed to parse server JSON");
         return;
     }
 
-    // 1. Setup Complete
     if (cJSON_GetObjectItem(root, "setupComplete") != nullptr) {
         s_setup_complete = true;
         s_state = LIVE_ACTIVE;
         Serial.println("[GeminiLive] Session ready (setupComplete)");
-        audio_beep(1800, 35);
+        audio_beep(1800, 25);
     }
 
-    // 2. Server Content (audio chunks, barge-in interruption, transcriptions)
     cJSON* server_content = cJSON_GetObjectItem(root, "serverContent");
     if (server_content && cJSON_IsObject(server_content)) {
         cJSON* interrupted = cJSON_GetObjectItem(server_content, "interrupted");
         if (interrupted && cJSON_IsTrue(interrupted)) {
-            Serial.println("[GeminiLive] Barge-in detected! Clearing speaker buffer.");
+            Serial.println("[GeminiLive] Barge-in! Flushing speaker buffer.");
             ring_clear();
             s_ai_speaking = false;
-        }
-
-        cJSON* in_trans = cJSON_GetObjectItem(server_content, "inputTranscription");
-        if (in_trans && cJSON_IsObject(in_trans)) {
-            cJSON* txt = cJSON_GetObjectItem(in_trans, "text");
-            if (txt && cJSON_IsString(txt) && txt->valuestring && strlen(txt->valuestring) > 0) {
-                Serial.printf("[GeminiLive] You: %s\n", txt->valuestring);
-            }
-        }
-
-        cJSON* out_trans = cJSON_GetObjectItem(server_content, "outputTranscription");
-        if (out_trans && cJSON_IsObject(out_trans)) {
-            cJSON* txt = cJSON_GetObjectItem(out_trans, "text");
-            if (txt && cJSON_IsString(txt) && txt->valuestring && strlen(txt->valuestring) > 0) {
-                Serial.printf("[GeminiLive] Gemini: %s\n", txt->valuestring);
-            }
         }
 
         cJSON* model_turn = cJSON_GetObjectItem(server_content, "modelTurn");
@@ -424,7 +435,6 @@ static void handle_gemini_message(const char* json_str, size_t len) {
         }
     }
 
-    // 3. Error payload
     cJSON* err_obj = cJSON_GetObjectItem(root, "error");
     if (err_obj && cJSON_IsObject(err_obj)) {
         cJSON* msg = cJSON_GetObjectItem(err_obj, "message");
@@ -455,7 +465,10 @@ static void ws_task_func(void* param) {
         return;
     }
 
-    // Send initial setup message
+    // Build low-latency setup payload:
+    // - thinkingBudget: 0 (no pre-speech thinking delay)
+    // - automaticActivityDetection tuned for fast turn-taking (silenceDurationMs: 320)
+    // - transcriptions disabled to eliminate extra server ASR overhead
     cJSON* setup_root = cJSON_CreateObject();
     cJSON* setup = cJSON_AddObjectToObject(setup_root, "setup");
     cJSON_AddStringToObject(setup, "model", s_model.c_str());
@@ -464,6 +477,9 @@ static void ws_task_func(void* param) {
     cJSON* mods = cJSON_AddArrayToObject(gen_cfg, "responseModalities");
     cJSON_AddItemToArray(mods, cJSON_CreateString("AUDIO"));
 
+    cJSON* think_cfg = cJSON_AddObjectToObject(gen_cfg, "thinkingConfig");
+    cJSON_AddNumberToObject(think_cfg, "thinkingBudget", 0);
+
     if (s_voice.length() > 0) {
         cJSON* speech_cfg = cJSON_AddObjectToObject(gen_cfg, "speechConfig");
         cJSON* voice_cfg = cJSON_AddObjectToObject(speech_cfg, "voiceConfig");
@@ -471,8 +487,12 @@ static void ws_task_func(void* param) {
         cJSON_AddStringToObject(prebuilt, "voiceName", s_voice.c_str());
     }
 
-    cJSON_AddObjectToObject(setup, "inputAudioTranscription");
-    cJSON_AddObjectToObject(setup, "outputAudioTranscription");
+    cJSON* rt_cfg = cJSON_AddObjectToObject(setup, "realtimeInputConfig");
+    cJSON* aad = cJSON_AddObjectToObject(rt_cfg, "automaticActivityDetection");
+    cJSON_AddBoolToObject(aad, "disabled", false);
+    cJSON_AddStringToObject(aad, "endOfSpeechSensitivity", "END_SENSITIVITY_HIGH");
+    cJSON_AddNumberToObject(aad, "prefixPaddingMs", 120);
+    cJSON_AddNumberToObject(aad, "silenceDurationMs", 320);
 
     if (s_system_instruction.length() > 0) {
         cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
@@ -494,22 +514,19 @@ static void ws_task_func(void* param) {
     size_t mic_accum_samples = 0;
     uint32_t setup_sent_ms = millis();
     bool was_muted = false;
-    uint32_t last_stat_ms = millis();
-    uint32_t tx_frames = 0;
-    uint16_t interval_peak = 0;
 
     while (!s_stop_requested && client.connected()) {
-        if (!s_setup_complete && (millis() - setup_sent_ms > 10000)) {
+        if (!s_setup_complete && (millis() - setup_sent_ms > 8000)) {
             Serial.println("[GeminiLive] Timeout waiting for setupComplete");
             s_state = LIVE_ERROR;
             break;
         }
 
-        // 1. Drain any incoming WebSocket frames
+        // 1. Drain incoming WebSocket frames
         int frame_guard = 0;
-        while (client.available() >= 2 && frame_guard++ < 8) {
+        while (client.available() >= 2 && frame_guard++ < 12) {
             uint8_t hdr[2];
-            if (!ws_read_exact(client, hdr, 2, 200)) break;
+            if (!ws_read_exact(client, hdr, 2, 150)) break;
 
             bool fin = (hdr[0] & 0x80) != 0;
             uint8_t opcode = hdr[0] & 0x0F;
@@ -518,11 +535,11 @@ static void ws_task_func(void* param) {
 
             if (payload_len == 126) {
                 uint8_t ext[2];
-                if (!ws_read_exact(client, ext, 2, 200)) break;
+                if (!ws_read_exact(client, ext, 2, 150)) break;
                 payload_len = ((uint64_t)ext[0] << 8) | ext[1];
             } else if (payload_len == 127) {
                 uint8_t ext[8];
-                if (!ws_read_exact(client, ext, 8, 200)) break;
+                if (!ws_read_exact(client, ext, 8, 150)) break;
                 payload_len = 0;
                 for (int i = 0; i < 8; ++i) {
                     payload_len = (payload_len << 8) | ext[i];
@@ -530,20 +547,17 @@ static void ws_task_func(void* param) {
             }
 
             uint8_t mask[4] = {0};
-            if (masked && !ws_read_exact(client, mask, 4, 200)) break;
+            if (masked && !ws_read_exact(client, mask, 4, 150)) break;
 
             if (opcode >= 0x8) {
                 uint8_t ctrl[128];
                 size_t to_read = (payload_len < sizeof(ctrl) - 1) ? (size_t)payload_len : (sizeof(ctrl) - 1);
-                if (to_read > 0 && !ws_read_exact(client, ctrl, to_read, 200)) break;
+                if (to_read > 0 && !ws_read_exact(client, ctrl, to_read, 150)) break;
                 if (masked) {
                     for (size_t i = 0; i < to_read; ++i) ctrl[i] ^= mask[i & 3];
                 }
                 if (opcode == 0x8) {
-                    uint16_t close_code = 0;
-                    if (to_read >= 2) {
-                        close_code = ((uint16_t)ctrl[0] << 8) | ctrl[1];
-                    }
+                    uint16_t close_code = (to_read >= 2) ? (((uint16_t)ctrl[0] << 8) | ctrl[1]) : 0;
                     Serial.printf("[GeminiLive] Server closed WebSocket (code=%u)\n", close_code);
                     if (close_code != 1000) {
                         s_state = LIVE_ERROR;
@@ -562,20 +576,19 @@ static void ws_task_func(void* param) {
             }
 
             if (rx_accum_len + payload_len >= WS_RX_BUF_SIZE) {
-                Serial.println("[GeminiLive] RX buffer overflow, dropping frame");
                 rx_accum_len = 0;
                 uint8_t trash[256];
                 uint64_t rem = payload_len;
                 while (rem > 0) {
                     size_t chunk = (rem > sizeof(trash)) ? sizeof(trash) : (size_t)rem;
-                    if (!ws_read_exact(client, trash, chunk, 200)) break;
+                    if (!ws_read_exact(client, trash, chunk, 150)) break;
                     rem -= chunk;
                 }
                 continue;
             }
 
             if (payload_len > 0) {
-                if (!ws_read_exact(client, s_ws_rx_buf + rx_accum_len, (size_t)payload_len, 1000)) {
+                if (!ws_read_exact(client, s_ws_rx_buf + rx_accum_len, (size_t)payload_len, 800)) {
                     break;
                 }
                 if (masked) {
@@ -593,7 +606,7 @@ static void ws_task_func(void* param) {
             }
         }
 
-        // 2. Capture 16kHz microphone audio and stream once setupComplete
+        // 2. Capture & stream 16kHz PCM16 in 32ms packets
         if (s_setup_complete) {
             uint32_t now_ms = millis();
             bool mic_muted = s_ai_speaking || (s_ring_count > 0) ||
@@ -602,22 +615,16 @@ static void ws_task_func(void* param) {
             if (mic_muted != was_muted) {
                 was_muted = mic_muted;
                 mic_accum_samples = 0;
-                Serial.println(mic_muted ? "[GeminiLive] Mic muted (AI speaking)" : "[GeminiLive] Mic unmuted (Listening)");
             }
 
             size_t read_count = 0;
             if (mic_muted) {
-                mic_read(s_mic_accum_buf, MIC_CHUNK_SAMPLES, &read_count, 30);
+                mic_read(s_mic_accum_buf, MIC_CHUNK_SAMPLES, &read_count, 25);
             } else {
                 size_t want = MIC_SEND_SAMPLES - mic_accum_samples;
                 if (want > MIC_CHUNK_SAMPLES) want = MIC_CHUNK_SAMPLES;
 
-                if (mic_read(s_mic_accum_buf + mic_accum_samples, want, &read_count, 30) && read_count > 0) {
-                    for (size_t i = 0; i < read_count; ++i) {
-                        int16_t s = s_mic_accum_buf[mic_accum_samples + i];
-                        uint16_t av = (uint16_t)(s < 0 ? -s : s);
-                        if (av > interval_peak) interval_peak = av;
-                    }
+                if (mic_read(s_mic_accum_buf + mic_accum_samples, want, &read_count, 25) && read_count > 0) {
                     mic_accum_samples += read_count;
                 }
 
@@ -638,24 +645,13 @@ static void ws_task_func(void* param) {
                     );
                     if (rc == 0) {
                         memcpy(s_ws_tx_buf + prefix_len + b64_len, suffix, suffix_len);
-                        size_t msg_len = prefix_len + b64_len + suffix_len;
-                        if (ws_send_frame(client, 0x1, (const uint8_t*)s_ws_tx_buf, msg_len)) {
-                            tx_frames++;
-                        }
+                        ws_send_frame(client, 0x1, (const uint8_t*)s_ws_tx_buf, prefix_len + b64_len + suffix_len);
                     }
                     mic_accum_samples = 0;
                 }
             }
-
-            if (now_ms - last_stat_ms >= 1000) {
-                last_stat_ms = now_ms;
-                Serial.printf("[GeminiLive] TX frames=%u, mic_peak=%u, spk_ring=%u, muted=%d\n",
-                              (unsigned)tx_frames, (unsigned)interval_peak,
-                              (unsigned)s_ring_count, mic_muted ? 1 : 0);
-                interval_peak = 0;
-            }
         } else {
-            vTaskDelay(pdMS_TO_TICKS(10));
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 
@@ -706,10 +702,9 @@ bool gemini_live_init(const String& api_key, const String& model, const String& 
                     s_pcm_decode_buf && s_pcm_resample_buf &&
                     s_mic_accum_buf && s_ring_buf;
 
-    Serial.printf("[GeminiLive] Initialized. Model: %s, Voice: %s, Key: %s, Buffers: %s\n",
+    Serial.printf("[GeminiLive] Initialized. Model: %s, Voice: %s, Buffers: %s\n",
                   s_model.c_str(),
                   s_voice.length() > 0 ? s_voice.c_str() : "default",
-                  s_api_key.length() > 0 ? "YES" : "NO",
                   alloc_ok ? "OK" : "FAIL");
 
     return (s_api_key.length() > 0) && alloc_ok;
@@ -732,7 +727,7 @@ bool gemini_live_start() {
     s_tasks_running = true;
     s_state = LIVE_CONNECTING;
 
-    xTaskCreatePinnedToCore(speaker_task_func, "gemini_spk", 4096, NULL, 2, &s_speaker_task, 1);
+    xTaskCreatePinnedToCore(speaker_task_func, "gemini_spk", 4096, NULL, 3, &s_speaker_task, 1);
     BaseType_t res = xTaskCreatePinnedToCore(ws_task_func, "gemini_ws", 20480, NULL, 2, &s_ws_task, 0);
     if (res != pdPASS) {
         s_stop_requested = true;
@@ -749,7 +744,7 @@ void gemini_live_stop() {
     }
     s_stop_requested = true;
     ring_clear();
-    audio_beep(1200, 35);
+    audio_beep(1200, 25);
 }
 
 void gemini_live_toggle() {
@@ -765,14 +760,12 @@ bool gemini_live_is_active() {
 }
 
 void gemini_live_update() {
-    // Edge-detect BOOT button press for instant toggle
     bool pressed = button_boot_is_pressed();
     if (pressed && !s_boot_btn_prev) {
         gemini_live_toggle();
     }
     s_boot_btn_prev = pressed;
 
-    // Drive pixel face UI state & sound-wave mouth amplitude
     uint32_t now = millis();
     switch (s_state) {
         case LIVE_CONNECTING:
