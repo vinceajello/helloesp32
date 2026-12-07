@@ -8,10 +8,10 @@
 #include "buttons/buttons.h"                    // Onboard buttons (BOOT & PWR)
 #include "display/display.h"                    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"                  // Graphics definitions
+#include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "mic/mic.h"                            // Microphone (ES8311 ADC)
 #include "pmu/pmu.h"                            // Power Management Unit (PMU) header
 #include "ssd/ssd.h"                            // MicroSD card and setup variables
-#include "stt/grokstt.h"                        // Grok Speech-to-Text API
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "wifi/wifi_scan.h"                     // WiFi scanning routines
 
@@ -103,22 +103,29 @@ void setup() {
     boot.step("Connected to WiFi", wifi_ok);
     delay(500);
 
-    // --- INITIALIZE GROK STT ---
-    String GROK_STT_API_KEY = setup_vars["GROK_STT_API_KEY"];
-    String GROK_STT_LANGUAGE = setup_vars["GROK_STT_LANGUAGE"];
+    // --- INITIALIZE GEMINI LIVE ---
+    // String GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
+    // if (GEMINI_API_KEY.length() == 0) {
+    //     GEMINI_API_KEY = setup_vars["GOOGLE_API_KEY"];
+    // }
+    // String GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
+    // if (GEMINI_LIVE_MODEL.length() == 0) {
+    //     GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+    // }
 
-    GROK_STT_LANGUAGE = "it";
-    String GROK_STT_MODEL = "grok-voice-transcribe-2.0";
+    String GEMINI_API_KEY = "";
+    String GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+    String GEMINI_LIVE_VOICE = "Zephyr";  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
 
-    bool grok_ok = grok_stt_init(GROK_STT_API_KEY, GROK_STT_MODEL, GROK_STT_LANGUAGE);
-    boot.step("Initializing Grok STT", grok_ok);
+    bool gemini_ok = gemini_live_init(GEMINI_API_KEY, GEMINI_LIVE_MODEL, GEMINI_LIVE_VOICE);
+    boot.step("Initializing Gemini Live", gemini_ok);
     delay(500);
 
     // --- START WIFI SCAN ---
     // wifi_scan_start_async();
 
-    // --- GROK STT TRANSCRIPTION UI WIDGET ---
-    grok_stt_create_ui(screen);
+    // --- GEMINI LIVE UI WIDGET ---
+    gemini_live_create_ui(screen);
 
     // --- BUTTON VISUAL FEEDBACK WIDGET ---
     // buttons_create_feedback_ui(screen);
@@ -132,10 +139,8 @@ void loop() {
     // Poll button states
     buttons_update();
 
-    // Grok STT non-blocking engine:
-    // Handles push-to-talk (hold BOOT), real-time recording, background Core 0 HTTPS upload,
-    // and live animated UI without blocking the main loop or freezing the display.
-    grok_stt_update();
+    // Gemini Live bidirectional audio & UI updater (non-blocking)
+    gemini_live_update();
 
     // Update on-screen visual feedback when buttons are pressed
     // buttons_update_feedback_ui();
