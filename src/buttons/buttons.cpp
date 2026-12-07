@@ -148,6 +148,10 @@ void buttons_create_feedback_ui(lv_obj_t* parent) {
         return;
     }
 
+    // Prevent LVGL from drawing a horizontal scrollbar when tabs extend past the right edge
+    lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(parent, LV_SCROLLBAR_MODE_OFF);
+
     s_btn_pwr = create_right_edge_tab(parent, BTN_PWR_HEIGHT, BTN_PWR_Y);
     s_btn_boot = create_right_edge_tab(parent, BTN_BOOT_HEIGHT, BTN_BOOT_Y);
 

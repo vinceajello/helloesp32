@@ -99,6 +99,7 @@ void setup() {
     GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
     GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
     GEMINI_LIVE_VOICE = setup_vars["GEMINI_LIVE_VOICE"];  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
+    GEMINI_LIVE_VOICE = "Puck";
 
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
