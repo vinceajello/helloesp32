@@ -88,15 +88,17 @@ void setup() {
     delay(500);
 
     // --- CHECK REQUIRED ENV VARIABLES ---
-    bool required_ok = setup_ok && setup_vars["SSID"].length() > 0 && setup_vars["PASSWORD"].length() > 0;
+    bool required_ok = setup_ok && setup_vars["SSID"].length() > 0 && setup_vars["PASSWORD"].length() > 0 &&
+                       setup_vars["GEMINI_API_KEY"].length() > 0 && setup_vars["GEMINI_LIVE_MODEL"].length() > 0 &&
+                       setup_vars["GEMINI_LIVE_VOICE"].length() > 0;
     boot.step("Checking required env variables", required_ok);
     delay(500);
 
     WIFI_SSID = setup_vars["SSID"];
     WIFI_PASSWORD = setup_vars["PASSWORD"];
-    GEMINI_API_KEY = "";
-    GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025";
-    GEMINI_LIVE_VOICE = "Zephyr";  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
+    GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
+    GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
+    GEMINI_LIVE_VOICE = setup_vars["GEMINI_LIVE_VOICE"];  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
 
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
