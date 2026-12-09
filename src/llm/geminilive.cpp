@@ -10,6 +10,7 @@
 #include "internals/audio/audio.h"
 #include "internals/buttons/buttons.h"
 #include "internals/mic/mic.h"
+#include "libraries/webtime/webtime.h"
 #include "tools/memory/memory_tools.h"
 #include "ui/face/ui_face.h"
 
@@ -527,10 +528,15 @@ static void ws_task_func(void* param) {
     cJSON_AddNumberToObject(aad, "prefixPaddingMs", 120);
     cJSON_AddNumberToObject(aad, "silenceDurationMs", 320);
 
-    // Inject persistent memory (/setup/memory.txt) into systemInstruction on every conversation start
+    // Inject current date/time and persistent memory (/setup/memory.txt) into systemInstruction on every conversation start
     String mem_text = read_memory();
     String full_instruction = s_system_instruction;
     if (full_instruction.length() > 0) {
+        full_instruction += "\n\n";
+    }
+    if (webtime_is_synced()) {
+        full_instruction += "[Current Date & Time]: ";
+        full_instruction += webtime_get_formatted("%Y-%m-%d %H:%M:%S (%A)");
         full_instruction += "\n\n";
     }
     full_instruction += "[Persistent Memory (/setup/memory.txt)]:\n";
