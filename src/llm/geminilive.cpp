@@ -51,7 +51,7 @@ static int16_t* s_pcm_resample_buf = nullptr;
 static int16_t* s_mic_accum_buf = nullptr;
 
 // Speaker playback ring buffer (16kHz mono samples in PSRAM)
-static const size_t SPEAKER_RING_CAPACITY = 48000;  // 3.0 seconds @ 16kHz
+static const size_t SPEAKER_RING_CAPACITY = 480000;  // 30.0 seconds @ 16kHz (~960KB PSRAM) to absorb faster-than-realtime bursts
 static int16_t* s_ring_buf = nullptr;
 static volatile size_t s_ring_head = 0;
 static volatile size_t s_ring_tail = 0;
@@ -579,7 +579,7 @@ static void ws_task_func(void* param) {
 
         // 1. Drain incoming WebSocket frames
         int frame_guard = 0;
-        while (client.available() >= 2 && frame_guard++ < 12) {
+        while (client.available() >= 2 && frame_guard++ < 64) {
             uint8_t hdr[2];
             if (!ws_read_exact(client, hdr, 2, 150)) break;
 
@@ -674,7 +674,11 @@ static void ws_task_func(void* param) {
 
             size_t read_count = 0;
             if (mic_muted) {
-                mic_read(s_mic_accum_buf, MIC_CHUNK_SAMPLES, &read_count, 25);
+                // Non-blocking drain of I2S RX DMA while muted so we don't stall WebSocket RX
+                mic_read(s_mic_accum_buf, MIC_CHUNK_SAMPLES, &read_count, 0);
+                if (client.available() < 2) {
+                    vTaskDelay(pdMS_TO_TICKS(1));
+                }
             } else {
                 size_t want = MIC_SEND_SAMPLES - mic_accum_samples;
                 if (want > MIC_CHUNK_SAMPLES) want = MIC_CHUNK_SAMPLES;
