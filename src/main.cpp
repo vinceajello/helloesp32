@@ -4,19 +4,19 @@
 
 #include <map>
 
-#include "audio/audio.h"                        // Audio codec (ES8311) and speaker
-#include "buttons/buttons.h"                    // Onboard buttons (BOOT & PWR)
-#include "display/display.h"                    // Hardware pin definitions (private to this file)
 #include "graphics/graphics.h"                  // Graphics definitions
+#include "internals/audio/audio.h"              // Audio codec (ES8311) and speaker
+#include "internals/buttons/buttons.h"          // Onboard buttons (BOOT & PWR)
+#include "internals/display/display.h"          // Hardware pin definitions (private to this file)
+#include "internals/mic/mic.h"                  // Microphone (ES8311 ADC)
+#include "internals/pmu/pmu.h"                  // Power Management Unit (PMU) header
+#include "internals/ssd/ssd.h"                  // MicroSD card and setup variables
+#include "internals/wifi/wifi_scan.h"           // WiFi scanning routines
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
-#include "mic/mic.h"                            // Microphone (ES8311 ADC)
 #include "pix/pix.h"                            // Pix agent system prompt
-#include "pmu/pmu.h"                            // Power Management Unit (PMU) header
-#include "ssd/ssd.h"                            // MicroSD card and setup variables
-#include "tools/memory_tools.h"                 // Persistent memory tools (read_memory / write_memory)
+#include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "ui/face/ui_face.h"                    // Pixel eyes & sound-wave mouth UI
-#include "wifi/wifi_scan.h"                     // WiFi scanning routines
 
 bool initialized = false;
 String WIFI_SSID = String("");

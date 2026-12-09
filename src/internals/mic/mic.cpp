@@ -1,9 +1,12 @@
 #include "mic.h"
 
+#include <driver/i2s_std.h>
+
 #include <algorithm>
 #include <cmath>
-#include <driver/i2s_std.h>
-#include "audio/audio.h"
+
+#include "internals/audio/audio.h"
+
 
 namespace {
 
@@ -35,18 +38,20 @@ bool mic_init(uint32_t sample_rate) {
     i2s_std_config_t rx_std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(s_sample_rate),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
-        .gpio_cfg = {
-            .mclk = static_cast<gpio_num_t>(AUDIO_I2S_MCLK_PIN),
-            .bclk = static_cast<gpio_num_t>(AUDIO_I2S_BCLK_PIN),
-            .ws   = static_cast<gpio_num_t>(AUDIO_I2S_WS_PIN),
-            .dout = static_cast<gpio_num_t>(AUDIO_I2S_DOUT_PIN),
-            .din  = static_cast<gpio_num_t>(AUDIO_I2S_DIN_PIN),
-            .invert_flags = {
-                .mclk_inv = false,
-                .bclk_inv = false,
-                .ws_inv   = false,
+        .gpio_cfg =
+            {
+                .mclk = static_cast<gpio_num_t>(AUDIO_I2S_MCLK_PIN),
+                .bclk = static_cast<gpio_num_t>(AUDIO_I2S_BCLK_PIN),
+                .ws = static_cast<gpio_num_t>(AUDIO_I2S_WS_PIN),
+                .dout = static_cast<gpio_num_t>(AUDIO_I2S_DOUT_PIN),
+                .din = static_cast<gpio_num_t>(AUDIO_I2S_DIN_PIN),
+                .invert_flags =
+                    {
+                        .mclk_inv = false,
+                        .bclk_inv = false,
+                        .ws_inv = false,
+                    },
             },
-        },
     };
 
     esp_err_t err = i2s_channel_init_std_mode(rx_chan, &rx_std_cfg);
@@ -102,11 +107,9 @@ bool mic_init(uint32_t sample_rate) {
     return true;
 }
 
-bool mic_is_initialized() {
-    return s_mic_initialized;
-}
+bool mic_is_initialized() { return s_mic_initialized; }
 
-bool mic_read(int16_t *buffer, size_t samples_to_read, size_t *samples_read, uint32_t timeout_ms) {
+bool mic_read(int16_t* buffer, size_t samples_to_read, size_t* samples_read, uint32_t timeout_ms) {
     if (!s_mic_initialized) {
         if (!mic_init()) {
             if (samples_read) *samples_read = 0;
@@ -169,9 +172,7 @@ void mic_set_gain(uint8_t gain_level) {
         gain_level = 10;
     }
     // Map levels 0..10 to ES8311 Reg 0x16 PGA gain
-    static const uint8_t gain_table[11] = {
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x24, 0x27, 0x2A, 0x38, 0x3A
-    };
+    static const uint8_t gain_table[11] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x24, 0x27, 0x2A, 0x38, 0x3A};
     audio_codec_write_reg(0x16, gain_table[gain_level]);
 }
 

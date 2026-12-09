@@ -2,7 +2,7 @@
 
 #include <Arduino.h>
 
-#include "pmu/pmu.h"
+#include "internals/pmu/pmu.h"
 
 namespace {
 

@@ -1,9 +1,10 @@
-#include "tools/memory_tools.h"
+#include "memory_tools.h"
 
 #include <SD_MMC.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
-#include "ssd/ssd.h"
+
+#include "internals/ssd/ssd.h"
 
 namespace {
 
@@ -114,10 +115,7 @@ bool write_memory(const String& content, bool append) {
 
     if (s_mem_mutex) xSemaphoreGive(s_mem_mutex);
 
-    Serial.printf("[Memory] %s %u bytes to %s (%s)\n",
-                  append ? "Appended" : "Wrote",
-                  (unsigned)content.length(),
-                  MEMORY_FILE_PATH,
+    Serial.printf("[Memory] %s %u bytes to %s (%s)\n", append ? "Appended" : "Wrote", (unsigned)content.length(), MEMORY_FILE_PATH,
                   ok ? "OK" : "FAIL");
     return ok;
 }
@@ -135,8 +133,7 @@ void memory_tools_add_declarations(cJSON* setup_obj) {
     {
         cJSON* fn = cJSON_CreateObject();
         cJSON_AddStringToObject(fn, "name", "read_memory");
-        cJSON_AddStringToObject(fn, "description",
-                                "Read the assistant's persistent long-term memory from /setup/memory.txt on the SD card.");
+        cJSON_AddStringToObject(fn, "description", "Read the assistant's persistent long-term memory from /setup/memory.txt on the SD card.");
         cJSON* params = cJSON_AddObjectToObject(fn, "parameters");
         cJSON_AddStringToObject(params, "type", "OBJECT");
         cJSON_AddObjectToObject(params, "properties");
