@@ -1,6 +1,6 @@
 #include "display.h"
 
-#include "../../graphics/graphics.h"
+#include "../../libraries/graphics/graphics.h"
 
 // 'bus' is static so it stays private to this file
 static Arduino_DataBus* bus = new Arduino_ESP32QSPI(LCD_CS, LCD_CLK, LCD_D0, LCD_D1, LCD_D2, LCD_D3);

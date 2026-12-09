@@ -4,7 +4,6 @@
 
 #include <map>
 
-#include "graphics/graphics.h"                  // Graphics definitions
 #include "internals/audio/audio.h"              // Audio codec (ES8311) and speaker
 #include "internals/buttons/buttons.h"          // Onboard buttons (BOOT & PWR)
 #include "internals/display/display.h"          // Hardware pin definitions (private to this file)
@@ -12,12 +11,14 @@
 #include "internals/pmu/pmu.h"                  // Power Management Unit (PMU) header
 #include "internals/ssd/ssd.h"                  // MicroSD card and setup variables
 #include "internals/wifi/wifi_scan.h"           // WiFi scanning routines
+#include "libraries/graphics/graphics.h"        // Graphics definitions
 #include "libraries/webtime/webtime.h"          // NTP clock synchronization
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "pix/pix.h"                            // Pix agent system prompt
 #include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "ui/face/ui_face.h"                    // Pixel eyes & sound-wave mouth UI
+
 
 bool initialized = false;
 String WIFI_SSID = String("");

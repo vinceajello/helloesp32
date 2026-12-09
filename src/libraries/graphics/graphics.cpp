@@ -2,8 +2,7 @@
 
 #include <esp_heap_caps.h>
 
-#include "../internals/display/display.h"
-
+#include "../../internals/display/display.h"
 
 uint32_t buf_size = SCREEN_WIDTH * SCREEN_HEIGHT / 10;
 
