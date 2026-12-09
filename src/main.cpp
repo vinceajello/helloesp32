@@ -12,6 +12,7 @@
 #include "internals/pmu/pmu.h"                  // Power Management Unit (PMU) header
 #include "internals/ssd/ssd.h"                  // MicroSD card and setup variables
 #include "internals/wifi/wifi_scan.h"           // WiFi scanning routines
+#include "libraries/webtime/webtime.h"          // NTP clock synchronization
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "pix/pix.h"                            // Pix agent system prompt
 #include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
@@ -21,6 +22,7 @@
 bool initialized = false;
 String WIFI_SSID = String("");
 String WIFI_PASSWORD = String("");
+String TIMEZONE = String("");
 String GEMINI_API_KEY = String("");
 String GEMINI_LIVE_MODEL = String("");
 String GEMINI_LIVE_VOICE = String("");
@@ -105,6 +107,12 @@ void setup() {
 
     WIFI_SSID = setup_vars["SSID"];
     WIFI_PASSWORD = setup_vars["PASSWORD"];
+    // Supported TIMEZONE values: "UTC", "Europe/London", "Europe/Paris", "Europe/Berlin", "Europe/Rome",
+    // "Europe/Madrid", "Europe/Amsterdam", "Europe/Zurich", "Europe/Athens", "Europe/Istanbul",
+    // "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "America/Sao_Paulo",
+    // "Asia/Dubai", "Asia/Kolkata", "Asia/Singapore", "Asia/Shanghai", "Asia/Tokyo", "Asia/Seoul",
+    // "Australia/Sydney", "Pacific/Auckland" (or any POSIX TZ string; empty defaults to "UTC").
+    TIMEZONE = "Europe/Rome";  // setup_vars["TIMEZONE"];
     GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
     GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
     GEMINI_LIVE_VOICE = setup_vars["GEMINI_LIVE_VOICE"];  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
@@ -119,6 +127,16 @@ void setup() {
     boot.write_message((String("Connecting to ") + WIFI_SSID + "...").c_str());
     bool wifi_ok = wifi_connect(WIFI_SSID, WIFI_PASSWORD);
     boot.step("Connected to WiFi", wifi_ok);
+    delay(500);
+
+    // --- SYNCHRONIZE CLOCK (WEBTIME) ---
+    bool time_ok = wifi_ok && webtime_init(TIMEZONE);
+    boot.step("Initializing WebTime", time_ok);
+    if (time_ok) {
+        boot.step(("Time: " + webtime_get_formatted()).c_str(), true);
+    } else {
+        boot.step("Syncing Time", false);
+    }
     delay(500);
 
     // --- INITIALIZE GEMINI LIVE ---
