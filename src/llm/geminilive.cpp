@@ -409,10 +409,18 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                 String result;
                 if (strcmp(fn_name, "read_note") == 0 || strcmp(fn_name, "list_notes") == 0 ||
                     strcmp(fn_name, "write_note") == 0 || strcmp(fn_name, "remove_note") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTES, 4000);
                     result = notes_execute(fn_name, args_obj);
+                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTES, 1200);
                 } else if (strcmp(fn_name, "read_latest_emails") == 0 || strcmp(fn_name, "read_email") == 0 ||
                            strcmp(fn_name, "mark_email_as_read") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 8000);
                     result = email_tools_execute(fn_name, args_obj);
+                    ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 1200);
+                } else if (strcmp(fn_name, "read_memory") == 0 || strcmp(fn_name, "write_memory") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_MEMORY, 4000);
+                    result = memory_tools_execute(fn_name, args_obj);
+                    ui_face_set_tool_icon(UI_FACE_TOOL_MEMORY, 1200);
                 } else {
                     result = memory_tools_execute(fn_name, args_obj);
                 }

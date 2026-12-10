@@ -4,6 +4,8 @@
 #include <cmath>
 #include <esp_random.h>
 
+#include "icons/tools/tool_icons.h"
+
 namespace {
 
 // Pixel Eyes geometry
@@ -30,9 +32,13 @@ static const uint32_t COLOR_RED   = 0xFF5252;
 static lv_obj_t* s_eye_left = nullptr;
 static lv_obj_t* s_eye_right = nullptr;
 static lv_obj_t* s_mouth_bars[MOUTH_BAR_COUNT] = {nullptr};
+static lv_obj_t* s_tool_icon_img = nullptr;
 
 static UiFaceState s_state = UI_FACE_IDLE;
 static UiFaceState s_last_applied_state = UI_FACE_IDLE;
+static volatile UiFaceToolIcon s_tool_icon = UI_FACE_TOOL_NONE;
+static volatile uint32_t s_tool_icon_until_ms = 0;
+static UiFaceToolIcon s_applied_tool_icon = UI_FACE_TOOL_NONE;
 static float s_mouth_level = 0.0f;
 static float s_smoothed_level = 0.0f;
 static bool s_created = false;
@@ -139,6 +145,43 @@ static void update_blink(uint32_t now) {
 }
 
 static void update_mouth(uint32_t now) {
+    UiFaceToolIcon active_icon = s_tool_icon;
+    bool show_tool_icon = (active_icon != UI_FACE_TOOL_NONE) && ((int32_t)(s_tool_icon_until_ms - now) > 0);
+    if (!show_tool_icon && s_tool_icon != UI_FACE_TOOL_NONE) {
+        s_tool_icon = UI_FACE_TOOL_NONE;
+        active_icon = UI_FACE_TOOL_NONE;
+    }
+
+    if (s_tool_icon_img) {
+        if (show_tool_icon) {
+            if (active_icon != s_applied_tool_icon) {
+                const lv_img_dsc_t* src = nullptr;
+                switch (active_icon) {
+                    case UI_FACE_TOOL_NOTES:  src = &icon_notes; break;
+                    case UI_FACE_TOOL_EMAIL:  src = &icon_email; break;
+                    case UI_FACE_TOOL_MEMORY: src = &icon_memory; break;
+                    default: break;
+                }
+                if (src) {
+                    lv_img_set_src(s_tool_icon_img, src);
+                }
+                s_applied_tool_icon = active_icon;
+            }
+            lv_obj_clear_flag(s_tool_icon_img, LV_OBJ_FLAG_HIDDEN);
+            for (int i = 0; i < MOUTH_BAR_COUNT; ++i) {
+                if (s_mouth_bars[i]) {
+                    lv_obj_add_flag(s_mouth_bars[i], LV_OBJ_FLAG_HIDDEN);
+                }
+            }
+            return;
+        } else {
+            if (s_applied_tool_icon != UI_FACE_TOOL_NONE) {
+                s_applied_tool_icon = UI_FACE_TOOL_NONE;
+            }
+            lv_obj_add_flag(s_tool_icon_img, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
     if (now - s_last_wave_ms < 25) {
         return;
     }
@@ -212,6 +255,12 @@ void ui_face_create(lv_obj_t* parent) {
         lv_obj_add_flag(s_mouth_bars[i], LV_OBJ_FLAG_HIDDEN);
     }
 
+    s_tool_icon_img = lv_img_create(parent);
+    lv_obj_align(s_tool_icon_img, LV_ALIGN_CENTER, 0, MOUTH_Y_OFFSET);
+    lv_obj_set_style_img_recolor(s_tool_icon_img, lv_color_hex(COLOR_WHITE), 0);
+    lv_obj_set_style_img_recolor_opa(s_tool_icon_img, LV_OPA_COVER, 0);
+    lv_obj_add_flag(s_tool_icon_img, LV_OBJ_FLAG_HIDDEN);
+
     s_created = true;
     s_last_applied_state = s_state;
     s_blink_phase = BLINK_OPEN;
@@ -226,6 +275,11 @@ void ui_face_set_mouth_level(float level) {
     if (level < 0.0f) level = 0.0f;
     if (level > 1.0f) level = 1.0f;
     s_mouth_level = level;
+}
+
+void ui_face_set_tool_icon(UiFaceToolIcon icon, uint32_t hold_ms) {
+    s_tool_icon_until_ms = millis() + hold_ms;
+    s_tool_icon = icon;
 }
 
 void ui_face_update() {
