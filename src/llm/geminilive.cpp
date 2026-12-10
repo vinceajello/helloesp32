@@ -11,6 +11,7 @@
 #include "internals/buttons/buttons.h"
 #include "internals/mic/mic.h"
 #include "libraries/webtime/webtime.h"
+#include "tools/email/email.h"
 #include "tools/memory/memory_tools.h"
 #include "tools/notes/notes.h"
 #include "ui/face/ui_face.h"
@@ -409,6 +410,9 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                 if (strcmp(fn_name, "read_note") == 0 || strcmp(fn_name, "list_notes") == 0 ||
                     strcmp(fn_name, "write_note") == 0 || strcmp(fn_name, "remove_note") == 0) {
                     result = notes_execute(fn_name, args_obj);
+                } else if (strcmp(fn_name, "read_latest_emails") == 0 || strcmp(fn_name, "read_email") == 0 ||
+                           strcmp(fn_name, "mark_email_as_read") == 0) {
+                    result = email_tools_execute(fn_name, args_obj);
                 } else {
                     result = memory_tools_execute(fn_name, args_obj);
                 }
@@ -553,6 +557,11 @@ static void ws_task_func(void* param) {
         "(list_notes, read_note, write_note, remove_note) stored in /setup/notes/. "
         "Use write_memory for key facts/preferences about the user, and use write_note/read_note/list_notes/remove_note "
         "when the user asks to take, organize, check, or delete notes.";
+    if (email_tools_is_configured()) {
+        full_instruction +=
+            " You also have Gmail tools (read_latest_emails, read_email, mark_email_as_read) "
+            "to check unread emails, read/summarize a specific email by UID, and mark emails as read.";
+    }
 
     cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
     cJSON* parts = cJSON_AddArrayToObject(sys_inst, "parts");
@@ -565,6 +574,9 @@ static void ws_task_func(void* param) {
 
     // Register list_notes, read_note, write_note, and remove_note tools
     notes_add_declarations(setup);
+
+    // Register read_latest_emails, read_email, and mark_email_as_read (if configured)
+    email_tools_add_declarations(setup);
 
     // Enable server-side Google Search grounding
     cJSON* tools_arr = cJSON_GetObjectItem(setup, "tools");

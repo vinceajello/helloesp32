@@ -15,11 +15,11 @@
 #include "libraries/webtime/webtime.h"          // NTP clock synchronization
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "pix/pix.h"                            // Pix agent system prompt
+#include "tools/email/email.h"                  // Gmail IMAP tools (read_latest_emails / read_email / mark_email_as_read)
 #include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
 #include "tools/notes/notes.h"                  // Persistent notes tools (read_note / list_notes / write_note)
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "ui/face/ui_face.h"                    // Pixel eyes & sound-wave mouth UI
-
 
 bool initialized = false;
 String WIFI_SSID = String("");
@@ -28,6 +28,8 @@ String TIMEZONE = String("");
 String GEMINI_API_KEY = String("");
 String GEMINI_LIVE_MODEL = String("");
 String GEMINI_LIVE_VOICE = String("");
+String GMAIL_EMAIL = String("");
+String GMAIL_APP_PASSWORD = String("");
 
 std::map<String, String> setup_vars;
 
@@ -114,16 +116,13 @@ void setup() {
 
     WIFI_SSID = setup_vars["SSID"];
     WIFI_PASSWORD = setup_vars["PASSWORD"];
-    // Supported TIMEZONE values: "UTC", "Europe/London", "Europe/Paris", "Europe/Berlin", "Europe/Rome",
-    // "Europe/Madrid", "Europe/Amsterdam", "Europe/Zurich", "Europe/Athens", "Europe/Istanbul",
-    // "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "America/Sao_Paulo",
-    // "Asia/Dubai", "Asia/Kolkata", "Asia/Singapore", "Asia/Shanghai", "Asia/Tokyo", "Asia/Seoul",
-    // "Australia/Sydney", "Pacific/Auckland" (or any POSIX TZ string; empty defaults to "UTC").
-    TIMEZONE = "Europe/Rome";  // setup_vars["TIMEZONE"];
+    TIMEZONE = setup_vars["TIMEZONE"];
     GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
     GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
-    GEMINI_LIVE_VOICE = setup_vars["GEMINI_LIVE_VOICE"];  // Options: Puck, Charon, Kore, Fenrir, Aoede, Zephyr
+    GEMINI_LIVE_VOICE = setup_vars["GEMINI_LIVE_VOICE"];
     GEMINI_LIVE_VOICE = "Puck";
+    GMAIL_EMAIL = setup_vars["GMAIL_EMAIL"];
+    GMAIL_APP_PASSWORD = setup_vars["GMAIL_APP_PASSWORD"];
 
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
@@ -145,6 +144,13 @@ void setup() {
         boot.step("Syncing Time", false);
     }
     delay(500);
+
+    // --- INITIALIZE EMAIL TOOLS (OPTIONAL) ---
+    bool email_ok = email_tools_init(GMAIL_EMAIL, GMAIL_APP_PASSWORD);
+    if (GMAIL_EMAIL.length() > 0 || GMAIL_APP_PASSWORD.length() > 0) {
+        boot.step("Initializing Email", email_ok);
+        delay(300);
+    }
 
     // --- INITIALIZE GEMINI LIVE ---
     bool gemini_ok = gemini_live_init(GEMINI_API_KEY, GEMINI_LIVE_MODEL, GEMINI_LIVE_VOICE, PIX_SYSTEM_PROMPT);
