@@ -16,6 +16,7 @@
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "pix/pix.h"                            // Pix agent system prompt
 #include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
+#include "tools/notes/notes.h"                  // Persistent notes tools (read_note / list_notes / write_note)
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "ui/face/ui_face.h"                    // Pixel eyes & sound-wave mouth UI
 
@@ -87,6 +88,11 @@ void setup() {
     // --- INITIALIZE PERSISTENT MEMORY (/setup/memory.txt) ---
     bool mem_ok = ssd_ok && memory_tools_init();
     boot.step("Initializing Memory", mem_ok);
+    delay(300);
+
+    // --- INITIALIZE NOTES (/setup/notes/) ---
+    bool notes_ok = ssd_ok && notes_init();
+    boot.step("Initializing Notes", notes_ok);
     delay(300);
 
     // --- LOAD SETUP VARIABLES ---

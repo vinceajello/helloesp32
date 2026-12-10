@@ -12,6 +12,7 @@
 #include "internals/mic/mic.h"
 #include "libraries/webtime/webtime.h"
 #include "tools/memory/memory_tools.h"
+#include "tools/notes/notes.h"
 #include "ui/face/ui_face.h"
 
 // ============================================================================
@@ -404,7 +405,13 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                 const char* fn_name = (name_obj && cJSON_IsString(name_obj)) ? name_obj->valuestring : "";
 
                 Serial.printf("[GeminiLive] ToolCall: %s (id=%s)\n", fn_name, call_id);
-                String result = memory_tools_execute(fn_name, args_obj);
+                String result;
+                if (strcmp(fn_name, "read_note") == 0 || strcmp(fn_name, "list_notes") == 0 ||
+                    strcmp(fn_name, "write_note") == 0 || strcmp(fn_name, "remove_note") == 0) {
+                    result = notes_execute(fn_name, args_obj);
+                } else {
+                    result = memory_tools_execute(fn_name, args_obj);
+                }
 
                 cJSON* resp_item = cJSON_CreateObject();
                 cJSON_AddStringToObject(resp_item, "id", call_id);
@@ -542,8 +549,10 @@ static void ws_task_func(void* param) {
     full_instruction += "[Persistent Memory (/setup/memory.txt)]:\n";
     full_instruction += (mem_text.length() > 0) ? mem_text : "(empty)";
     full_instruction +=
-        "\n\nYou have two tools: read_memory and write_memory. "
-        "Use write_memory autonomously whenever the user shares important facts, preferences, or asks you to remember something.";
+        "\n\nYou have persistent memory tools (read_memory, write_memory) and note-taking tools "
+        "(list_notes, read_note, write_note, remove_note) stored in /setup/notes/. "
+        "Use write_memory for key facts/preferences about the user, and use write_note/read_note/list_notes/remove_note "
+        "when the user asks to take, organize, check, or delete notes.";
 
     cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
     cJSON* parts = cJSON_AddArrayToObject(sys_inst, "parts");
@@ -553,6 +562,9 @@ static void ws_task_func(void* param) {
 
     // Register read_memory and write_memory tools
     memory_tools_add_declarations(setup);
+
+    // Register list_notes, read_note, write_note, and remove_note tools
+    notes_add_declarations(setup);
 
     // Enable server-side Google Search grounding
     cJSON* tools_arr = cJSON_GetObjectItem(setup, "tools");
