@@ -29,7 +29,7 @@ static const char* HOST_KEY_SD_PATH = "/setup/ssh_host_ed25519_key";
 static const uint32_t MAX_SFTP_PACKET_LEN = 65536 + 1024;
 static const uint32_t MAX_READ_CHUNK = 32768;
 static const size_t MAX_HANDLES = 16;
-static const uint32_t SFTP_TASK_STACK = 20480;
+static const uint32_t SFTP_TASK_STACK = 12288;
 
 // SFTP v3 packet types
 enum SftpPacketType : uint8_t {
