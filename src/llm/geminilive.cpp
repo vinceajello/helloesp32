@@ -11,6 +11,7 @@
 #include "internals/buttons/buttons.h"
 #include "internals/mic/mic.h"
 #include "libraries/webtime/webtime.h"
+#include "tools/calendar/calendar.h"
 #include "tools/email/email.h"
 #include "tools/memory/memory_tools.h"
 #include "tools/notes/notes.h"
@@ -417,6 +418,11 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 8000);
                     result = email_tools_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 1200);
+                } else if (strcmp(fn_name, "list_events") == 0 || strcmp(fn_name, "create_event") == 0 ||
+                           strcmp(fn_name, "update_event") == 0 || strcmp(fn_name, "freebusy_query") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 8000);
+                    result = calendar_tools_execute(fn_name, args_obj);
+                    ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 1200);
                 } else if (strcmp(fn_name, "read_memory") == 0 || strcmp(fn_name, "write_memory") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_MEMORY, 4000);
                     result = memory_tools_execute(fn_name, args_obj);
@@ -570,6 +576,11 @@ static void ws_task_func(void* param) {
             " You also have Gmail tools (read_latest_emails, read_email, mark_email_as_read) "
             "to check unread emails, read/summarize a specific email by UID, and mark emails as read.";
     }
+    if (calendar_tools_is_configured()) {
+        full_instruction +=
+            " You also have Google Calendar tools (list_events, create_event, update_event, freebusy_query) "
+            "to check upcoming events, schedule or update events, and check availability.";
+    }
 
     cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
     cJSON* parts = cJSON_AddArrayToObject(sys_inst, "parts");
@@ -585,6 +596,9 @@ static void ws_task_func(void* param) {
 
     // Register read_latest_emails, read_email, and mark_email_as_read (if configured)
     email_tools_add_declarations(setup);
+
+    // Register list_events, create_event, update_event, and freebusy_query (if configured)
+    calendar_tools_add_declarations(setup);
 
     // Enable server-side Google Search grounding
     cJSON* tools_arr = cJSON_GetObjectItem(setup, "tools");

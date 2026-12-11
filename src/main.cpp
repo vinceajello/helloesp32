@@ -15,6 +15,7 @@
 #include "libraries/webtime/webtime.h"          // NTP clock synchronization
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "pix/pix.h"                            // Pix agent system prompt
+#include "tools/calendar/calendar.h"            // Google Calendar tools (list_events / create_event / update_event / freebusy_query)
 #include "tools/email/email.h"                  // Gmail IMAP tools (read_latest_emails / read_email / mark_email_as_read)
 #include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
 #include "tools/notes/notes.h"                  // Persistent notes tools (read_note / list_notes / write_note)
@@ -30,6 +31,10 @@ String GEMINI_LIVE_MODEL = String("");
 String GEMINI_LIVE_VOICE = String("");
 String GMAIL_EMAIL = String("");
 String GMAIL_APP_PASSWORD = String("");
+String GCAL_CLIENT_ID = String("");
+String GCAL_CLIENT_SECRET = String("");
+String GCAL_REFRESH_TOKEN = String("");
+String GCAL_CALENDAR_ID = String("");
 
 std::map<String, String> setup_vars;
 
@@ -123,6 +128,10 @@ void setup() {
     GEMINI_LIVE_VOICE = "Puck";
     GMAIL_EMAIL = setup_vars["GMAIL_EMAIL"];
     GMAIL_APP_PASSWORD = setup_vars["GMAIL_APP_PASSWORD"];
+    GCAL_CLIENT_ID = setup_vars["GCAL_CLIENT_ID"];
+    GCAL_CLIENT_SECRET = setup_vars["GCAL_CLIENT_SECRET"];
+    GCAL_REFRESH_TOKEN = setup_vars["GCAL_REFRESH_TOKEN"];
+    GCAL_CALENDAR_ID = setup_vars["GCAL_CALENDAR_ID"];
 
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
@@ -149,6 +158,13 @@ void setup() {
     bool email_ok = email_tools_init(GMAIL_EMAIL, GMAIL_APP_PASSWORD);
     if (GMAIL_EMAIL.length() > 0 || GMAIL_APP_PASSWORD.length() > 0) {
         boot.step("Initializing Email", email_ok);
+        delay(300);
+    }
+
+    // --- INITIALIZE GOOGLE CALENDAR TOOLS (OPTIONAL) ---
+    bool cal_ok = calendar_tools_init(GCAL_CLIENT_ID, GCAL_CLIENT_SECRET, GCAL_REFRESH_TOKEN, GCAL_CALENDAR_ID, TIMEZONE);
+    if (GCAL_CLIENT_ID.length() > 0 || GCAL_CLIENT_SECRET.length() > 0 || GCAL_REFRESH_TOKEN.length() > 0) {
+        boot.step("Initializing Calendar", cal_ok);
         delay(300);
     }
 

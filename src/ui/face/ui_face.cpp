@@ -157,9 +157,10 @@ static void update_mouth(uint32_t now) {
             if (active_icon != s_applied_tool_icon) {
                 const lv_img_dsc_t* src = nullptr;
                 switch (active_icon) {
-                    case UI_FACE_TOOL_NOTES:  src = &icon_notes; break;
-                    case UI_FACE_TOOL_EMAIL:  src = &icon_email; break;
-                    case UI_FACE_TOOL_MEMORY: src = &icon_memory; break;
+                    case UI_FACE_TOOL_NOTES:    src = &icon_notes; break;
+                    case UI_FACE_TOOL_EMAIL:    src = &icon_email; break;
+                    case UI_FACE_TOOL_MEMORY:   src = &icon_memory; break;
+                    case UI_FACE_TOOL_CALENDAR: src = &icon_calendar; break;
                     default: break;
                 }
                 if (src) {
