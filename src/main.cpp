@@ -12,6 +12,7 @@
 #include "internals/ssd/ssd.h"                  // MicroSD card and setup variables
 #include "internals/wifi/wifi_scan.h"           // WiFi scanning routines
 #include "libraries/graphics/graphics.h"        // Graphics definitions
+#include "libraries/sftp/sftp.h"                // SFTP server over WiFi + mDNS (pix.local)
 #include "libraries/webtime/webtime.h"          // NTP clock synchronization
 #include "llm/geminilive.h"                     // Google Gemini Live API (wss://)
 #include "pix/pix.h"                            // Pix agent system prompt
@@ -35,6 +36,8 @@ String GCAL_CLIENT_ID = String("");
 String GCAL_CLIENT_SECRET = String("");
 String GCAL_REFRESH_TOKEN = String("");
 String GCAL_CALENDAR_ID = String("");
+String SFTP_USERNAME = String("");
+String SFTP_PASSWORD = String("");
 
 std::map<String, String> setup_vars;
 
@@ -133,6 +136,12 @@ void setup() {
     GCAL_REFRESH_TOKEN = setup_vars["GCAL_REFRESH_TOKEN"];
     GCAL_CALENDAR_ID = setup_vars["GCAL_CALENDAR_ID"];
 
+    SFTP_USERNAME = setup_vars["SFTP_USERNAME"];
+    SFTP_PASSWORD = setup_vars["SFTP_PASSWORD"];
+
+    WIFI_SSID = "Finanza.tech";
+    WIFI_PASSWORD = "thenewway";
+
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
     wifi_init();
@@ -153,6 +162,11 @@ void setup() {
         boot.step("Syncing Time", false);
     }
     delay(500);
+
+    // --- INITIALIZE SFTP SERVER (pix.local) ---
+    bool sftp_ok = wifi_ok && ssd_ok && sftp_init(SFTP_USERNAME, SFTP_PASSWORD);
+    boot.step("Initializing SFTP", sftp_ok);
+    delay(300);
 
     // --- INITIALIZE EMAIL TOOLS (OPTIONAL) ---
     bool email_ok = email_tools_init(GMAIL_EMAIL, GMAIL_APP_PASSWORD);
