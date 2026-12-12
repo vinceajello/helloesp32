@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <libssh/libssh.h>
+#include <libssh/server.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -19,8 +21,7 @@
 
 #include "internals/ssd/ssd.h"
 #include "libssh_esp32.h"
-#include <libssh/libssh.h>
-#include <libssh/server.h>
+
 
 namespace {
 
@@ -128,10 +129,8 @@ class ByteReader {
 
     bool read_u32(uint32_t& out) {
         if (_pos + 4 > _len) return false;
-        out = (static_cast<uint32_t>(_data[_pos]) << 24) |
-              (static_cast<uint32_t>(_data[_pos + 1]) << 16) |
-              (static_cast<uint32_t>(_data[_pos + 2]) << 8) |
-              static_cast<uint32_t>(_data[_pos + 3]);
+        out = (static_cast<uint32_t>(_data[_pos]) << 24) | (static_cast<uint32_t>(_data[_pos + 1]) << 16) |
+              (static_cast<uint32_t>(_data[_pos + 2]) << 8) | static_cast<uint32_t>(_data[_pos + 3]);
         _pos += 4;
         return true;
     }
@@ -211,13 +210,10 @@ class ByteWriter {
         write_bytes(reinterpret_cast<const uint8_t*>(s), len);
     }
 
-    void write_string(const String& s) {
-        write_bytes(reinterpret_cast<const uint8_t*>(s.c_str()), static_cast<uint32_t>(s.length()));
-    }
+    void write_string(const String& s) { write_bytes(reinterpret_cast<const uint8_t*>(s.c_str()), static_cast<uint32_t>(s.length())); }
 
     void write_attrs(const SftpAttrInfo& attr) {
-        uint32_t flags = SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_UIDGID |
-                         SSH_FILEXFER_ATTR_PERMISSIONS | SSH_FILEXFER_ATTR_ACMODTIME;
+        uint32_t flags = SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_UIDGID | SSH_FILEXFER_ATTR_PERMISSIONS | SSH_FILEXFER_ATTR_ACMODTIME;
         write_u32(flags);
         write_u64(attr.size);
         write_u32(0);  // uid
@@ -356,11 +352,8 @@ static String format_longname(const String& name, const SftpAttrInfo& attr) {
     }
 
     char line[128];
-    snprintf(line, sizeof(line), "%s   1 %-8s %-8s %8llu %s ",
-             attr.is_dir ? "drwxr-xr-x" : "-rw-r--r--",
-             "pix", "pix",
-             static_cast<unsigned long long>(attr.size),
-             date_buf);
+    snprintf(line, sizeof(line), "%s   1 %-8s %-8s %8llu %s ", attr.is_dir ? "drwxr-xr-x" : "-rw-r--r--", "pix", "pix",
+             static_cast<unsigned long long>(attr.size), date_buf);
     return String(line) + name;
 }
 
@@ -442,9 +435,8 @@ static bool send_status(ssh_channel chan, std::vector<uint8_t>& tx, uint32_t id,
 
 static bool send_handle(ssh_channel chan, std::vector<uint8_t>& tx, uint32_t id, uint32_t slot, uint32_t gen) {
     uint8_t raw[8] = {
-        static_cast<uint8_t>((slot >> 24) & 0xFF), static_cast<uint8_t>((slot >> 16) & 0xFF),
-        static_cast<uint8_t>((slot >> 8) & 0xFF),  static_cast<uint8_t>(slot & 0xFF),
-        static_cast<uint8_t>((gen >> 24) & 0xFF),  static_cast<uint8_t>((gen >> 16) & 0xFF),
+        static_cast<uint8_t>((slot >> 24) & 0xFF), static_cast<uint8_t>((slot >> 16) & 0xFF), static_cast<uint8_t>((slot >> 8) & 0xFF),
+        static_cast<uint8_t>(slot & 0xFF),         static_cast<uint8_t>((gen >> 24) & 0xFF),  static_cast<uint8_t>((gen >> 16) & 0xFF),
         static_cast<uint8_t>((gen >> 8) & 0xFF),   static_cast<uint8_t>(gen & 0xFF),
     };
     ByteWriter w(tx);
@@ -457,10 +449,10 @@ static bool send_handle(ssh_channel chan, std::vector<uint8_t>& tx, uint32_t id,
 
 static SftpHandle* lookup_handle(SftpHandle* table, const uint8_t* raw, uint32_t raw_len, bool expect_dir) {
     if (!raw || raw_len != 8) return nullptr;
-    uint32_t slot = (static_cast<uint32_t>(raw[0]) << 24) | (static_cast<uint32_t>(raw[1]) << 16) |
-                    (static_cast<uint32_t>(raw[2]) << 8) | static_cast<uint32_t>(raw[3]);
-    uint32_t gen = (static_cast<uint32_t>(raw[4]) << 24) | (static_cast<uint32_t>(raw[5]) << 16) |
-                   (static_cast<uint32_t>(raw[6]) << 8) | static_cast<uint32_t>(raw[7]);
+    uint32_t slot = (static_cast<uint32_t>(raw[0]) << 24) | (static_cast<uint32_t>(raw[1]) << 16) | (static_cast<uint32_t>(raw[2]) << 8) |
+                    static_cast<uint32_t>(raw[3]);
+    uint32_t gen = (static_cast<uint32_t>(raw[4]) << 24) | (static_cast<uint32_t>(raw[5]) << 16) | (static_cast<uint32_t>(raw[6]) << 8) |
+                   static_cast<uint32_t>(raw[7]);
     if (slot >= MAX_HANDLES) return nullptr;
     SftpHandle& h = table[slot];
     if (!h.in_use || h.gen != gen || h.is_dir != expect_dir) return nullptr;
@@ -469,10 +461,10 @@ static SftpHandle* lookup_handle(SftpHandle* table, const uint8_t* raw, uint32_t
 
 static SftpHandle* lookup_any_handle(SftpHandle* table, const uint8_t* raw, uint32_t raw_len, uint32_t& out_slot) {
     if (!raw || raw_len != 8) return nullptr;
-    uint32_t slot = (static_cast<uint32_t>(raw[0]) << 24) | (static_cast<uint32_t>(raw[1]) << 16) |
-                    (static_cast<uint32_t>(raw[2]) << 8) | static_cast<uint32_t>(raw[3]);
-    uint32_t gen = (static_cast<uint32_t>(raw[4]) << 24) | (static_cast<uint32_t>(raw[5]) << 16) |
-                   (static_cast<uint32_t>(raw[6]) << 8) | static_cast<uint32_t>(raw[7]);
+    uint32_t slot = (static_cast<uint32_t>(raw[0]) << 24) | (static_cast<uint32_t>(raw[1]) << 16) | (static_cast<uint32_t>(raw[2]) << 8) |
+                    static_cast<uint32_t>(raw[3]);
+    uint32_t gen = (static_cast<uint32_t>(raw[4]) << 24) | (static_cast<uint32_t>(raw[5]) << 16) | (static_cast<uint32_t>(raw[6]) << 8) |
+                   static_cast<uint32_t>(raw[7]);
     if (slot >= MAX_HANDLES) return nullptr;
     SftpHandle& h = table[slot];
     if (!h.in_use || h.gen != gen) return nullptr;
@@ -507,8 +499,8 @@ static void run_sftp_subsystem(ssh_channel chan) {
 
     uint8_t hdr[4];
     while (!s_stop_requested && channel_read_exact(chan, hdr, sizeof(hdr))) {
-        uint32_t pkt_len = (static_cast<uint32_t>(hdr[0]) << 24) | (static_cast<uint32_t>(hdr[1]) << 16) |
-                           (static_cast<uint32_t>(hdr[2]) << 8) | static_cast<uint32_t>(hdr[3]);
+        uint32_t pkt_len = (static_cast<uint32_t>(hdr[0]) << 24) | (static_cast<uint32_t>(hdr[1]) << 16) | (static_cast<uint32_t>(hdr[2]) << 8) |
+                           static_cast<uint32_t>(hdr[3]);
         if (pkt_len == 0 || pkt_len > MAX_SFTP_PACKET_LEN) {
             Serial.printf("[SFTP] Invalid packet length: %lu\n", static_cast<unsigned long>(pkt_len));
             break;
@@ -843,8 +835,7 @@ static void run_sftp_subsystem(ssh_channel chan) {
                 uint64_t offset = 0;
                 const uint8_t* data_ptr = nullptr;
                 uint32_t data_len = 0;
-                if (!r.read_bytes_view(h_ptr, h_len) || !r.read_u64(offset) ||
-                    !r.read_bytes_view(data_ptr, data_len)) {
+                if (!r.read_bytes_view(h_ptr, h_len) || !r.read_u64(offset) || !r.read_bytes_view(data_ptr, data_len)) {
                     ok = send_status(chan, tx, id, SSH_FX_BAD_MESSAGE, "Bad write");
                     break;
                 }
@@ -853,8 +844,7 @@ static void run_sftp_subsystem(ssh_channel chan) {
                     ok = send_status(chan, tx, id, SSH_FX_FAILURE, "Invalid file handle");
                     break;
                 }
-                off_t seek_res = h->append_mode ? ::lseek(h->fd, 0, SEEK_END)
-                                                : ::lseek(h->fd, static_cast<off_t>(offset), SEEK_SET);
+                off_t seek_res = h->append_mode ? ::lseek(h->fd, 0, SEEK_END) : ::lseek(h->fd, static_cast<off_t>(offset), SEEK_SET);
                 if (seek_res < 0) {
                     ok = send_status(chan, tx, id, errno_to_sftp_status(errno), strerror(errno));
                     break;
@@ -1049,7 +1039,10 @@ static bool authenticate_session(ssh_session session) {
 
         if (type == SSH_REQUEST_AUTH && subtype == SSH_AUTH_METHOD_PASSWORD) {
             const char* user = ssh_message_auth_user(msg);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
             const char* pass = ssh_message_auth_password(msg);
+#pragma GCC diagnostic pop
             if (constant_time_equals(user, s_username) && constant_time_equals(pass, s_password)) {
                 Serial.printf("[SFTP] Authenticated user \"%s\"\n", user ? user : "");
                 ssh_message_auth_reply_success(msg, 0);
@@ -1085,8 +1078,7 @@ static void handle_client_session(ssh_session session) {
     while (!s_stop_requested && !chan) {
         ssh_message msg = ssh_message_get(session);
         if (!msg) break;
-        if (ssh_message_type(msg) == SSH_REQUEST_CHANNEL_OPEN &&
-            ssh_message_subtype(msg) == SSH_CHANNEL_SESSION) {
+        if (ssh_message_type(msg) == SSH_REQUEST_CHANNEL_OPEN && ssh_message_subtype(msg) == SSH_CHANNEL_SESSION) {
             chan = ssh_message_channel_request_open_reply_accept(msg);
         } else {
             ssh_message_reply_default(msg);
@@ -1172,8 +1164,7 @@ static void sftp_server_task(void* /*param*/) {
         return;
     }
 
-    Serial.printf("[SFTP] Listening on port %u (sftp %s@%s.local or %s@%s)\n",
-                  static_cast<unsigned>(s_port), s_username.c_str(), s_mdns_host.c_str(),
+    Serial.printf("[SFTP] Listening on port %u (sftp %s@%s.local or %s@%s)\n", static_cast<unsigned>(s_port), s_username.c_str(), s_mdns_host.c_str(),
                   s_username.c_str(), WiFi.localIP().toString().c_str());
 
     socket_t listen_fd = ssh_bind_get_fd(sshbind);
@@ -1270,6 +1261,4 @@ void sftp_stop() {
     MDNS.end();
 }
 
-bool sftp_is_running() {
-    return s_running;
-}
+bool sftp_is_running() { return s_running; }

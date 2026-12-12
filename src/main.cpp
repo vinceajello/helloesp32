@@ -139,9 +139,6 @@ void setup() {
     SFTP_USERNAME = setup_vars["SFTP_USERNAME"];
     SFTP_PASSWORD = setup_vars["SFTP_PASSWORD"];
 
-    WIFI_SSID = "Finanza.tech";
-    WIFI_PASSWORD = "thenewway";
-
     // --- INITIALIZE WIFI ---
     boot.step("Initializing WiFi", true);
     wifi_init();
