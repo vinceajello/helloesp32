@@ -665,7 +665,9 @@ static void ws_task_func(void* param) {
                 }
                 if (opcode == 0x8) {
                     uint16_t close_code = (to_read >= 2) ? (((uint16_t)ctrl[0] << 8) | ctrl[1]) : 0;
-                    Serial.printf("[GeminiLive] Server closed WebSocket (code=%u)\n", close_code);
+                    ctrl[to_read] = '\0';
+                    const char* close_reason = (to_read > 2) ? reinterpret_cast<const char*>(ctrl + 2) : "";
+                    Serial.printf("[GeminiLive] Server closed WebSocket (code=%u, reason=%s)\n", close_code, close_reason);
                     if (close_code != 1000) {
                         s_state = LIVE_ERROR;
                     }
