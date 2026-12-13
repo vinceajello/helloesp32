@@ -128,7 +128,6 @@ void setup() {
     GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
     GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
     GEMINI_LIVE_VOICE = setup_vars["GEMINI_LIVE_VOICE"];
-    GEMINI_LIVE_VOICE = "Puck";
     GMAIL_EMAIL = setup_vars["GMAIL_EMAIL"];
     GMAIL_APP_PASSWORD = setup_vars["GMAIL_APP_PASSWORD"];
     GCAL_CLIENT_ID = setup_vars["GCAL_CLIENT_ID"];

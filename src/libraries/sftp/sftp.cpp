@@ -30,7 +30,9 @@ static const char* HOST_KEY_SD_PATH = "/setup/ssh_host_ed25519_key";
 static const uint32_t MAX_SFTP_PACKET_LEN = 65536 + 1024;
 static const uint32_t MAX_READ_CHUNK = 32768;
 static const size_t MAX_HANDLES = 16;
-static const uint32_t SFTP_TASK_STACK = 12288;
+static const uint32_t SFTP_ACCEPT_STACK = 12288;
+static const uint32_t SFTP_CLIENT_STACK = 28672;
+static const int MAX_CLIENT_SESSIONS = 3;
 
 // SFTP v3 packet types
 enum SftpPacketType : uint8_t {
@@ -113,6 +115,9 @@ static uint16_t s_port = 22;
 static TaskHandle_t s_task_handle = nullptr;
 static volatile bool s_running = false;
 static volatile bool s_stop_requested = false;
+static int s_active_sessions = 0;
+static portMUX_TYPE s_session_mux = portMUX_INITIALIZER_UNLOCKED;
+
 static bool s_libssh_initialized = false;
 
 // ---- Big-endian buffer reader / writer ----
@@ -396,6 +401,9 @@ static bool channel_read_exact(ssh_channel chan, uint8_t* dst, size_t len) {
             return false;
         }
         int n = ssh_channel_read_timeout(chan, dst + got, static_cast<uint32_t>(len - got), 0, 250);
+        if (n == SSH_AGAIN) {
+            continue;
+        }
         if (n < 0) {
             return false;
         }
@@ -1126,6 +1134,23 @@ static void handle_client_session(ssh_session session) {
     ssh_channel_free(chan);
 }
 
+static void sftp_client_task(void* param) {
+    ssh_session session = static_cast<ssh_session>(param);
+    Serial.println("[SFTP] Client connected.");
+    handle_client_session(session);
+    ssh_disconnect(session);
+    ssh_free(session);
+    Serial.println("[SFTP] Client disconnected.");
+
+    portENTER_CRITICAL(&s_session_mux);
+    if (s_active_sessions > 0) {
+        --s_active_sessions;
+    }
+    portEXIT_CRITICAL(&s_session_mux);
+
+    vTaskDelete(nullptr);
+}
+
 static void sftp_server_task(void* /*param*/) {
     if (!s_libssh_initialized) {
         libssh_begin();
@@ -1186,12 +1211,35 @@ static void sftp_server_task(void* /*param*/) {
         }
 
         if (ssh_bind_accept(sshbind, session) == SSH_OK) {
-            Serial.println("[SFTP] Client connected.");
-            handle_client_session(session);
-            ssh_disconnect(session);
-            Serial.println("[SFTP] Client disconnected.");
+            bool can_spawn = false;
+            portENTER_CRITICAL(&s_session_mux);
+            if (s_active_sessions < MAX_CLIENT_SESSIONS) {
+                ++s_active_sessions;
+                can_spawn = true;
+            }
+            portEXIT_CRITICAL(&s_session_mux);
+
+            if (!can_spawn) {
+                Serial.println("[SFTP] Max concurrent sessions reached, rejecting client.");
+                ssh_disconnect(session);
+                ssh_free(session);
+                continue;
+            }
+
+            BaseType_t spawned = xTaskCreatePinnedToCore(sftp_client_task, "sftp_cli", SFTP_CLIENT_STACK, session, 1, nullptr, 0);
+            if (spawned != pdPASS) {
+                Serial.println("[SFTP] Failed to spawn client task.");
+                portENTER_CRITICAL(&s_session_mux);
+                if (s_active_sessions > 0) {
+                    --s_active_sessions;
+                }
+                portEXIT_CRITICAL(&s_session_mux);
+                ssh_disconnect(session);
+                ssh_free(session);
+            }
+        } else {
+            ssh_free(session);
         }
-        ssh_free(session);
     }
 
     ssh_bind_free(sshbind);
@@ -1237,7 +1285,7 @@ bool sftp_init(const String& username, const String& password, uint16_t port, co
     }
 
     s_running = true;
-    BaseType_t res = xTaskCreatePinnedToCore(sftp_server_task, "sftp_srv", SFTP_TASK_STACK, nullptr, 1, &s_task_handle, 0);
+    BaseType_t res = xTaskCreatePinnedToCore(sftp_server_task, "sftp_srv", SFTP_ACCEPT_STACK, nullptr, 1, &s_task_handle, 0);
     if (res != pdPASS) {
         s_running = false;
         s_task_handle = nullptr;
@@ -1254,7 +1302,14 @@ void sftp_stop() {
     }
     s_stop_requested = true;
     uint32_t waited = 0;
-    while (s_running && waited < 3000) {
+    while (waited < 3000) {
+        int active = 0;
+        portENTER_CRITICAL(&s_session_mux);
+        active = s_active_sessions;
+        portEXIT_CRITICAL(&s_session_mux);
+        if (!s_running && active == 0) {
+            break;
+        }
         vTaskDelay(pdMS_TO_TICKS(50));
         waited += 50;
     }
