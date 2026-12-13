@@ -23,10 +23,25 @@ void UIBootSequence::write_error(const char* msg) {
 }
 
 void UIBootSequence::_create_step_label(const char* msg, uint32_t color) {
+    if (_step_count >= _max_visible_steps) {
+        for (auto it = _labels.begin(); it != _labels.end();) {
+            lv_coord_t new_y = lv_obj_get_y(*it) - _gap;
+            if (new_y < 60) {
+                lv_obj_del(*it);
+                it = _labels.erase(it);
+            } else {
+                lv_obj_set_y(*it, new_y);
+                ++it;
+            }
+        }
+    }
+
+    int row = (_step_count < _max_visible_steps) ? _step_count : (_max_visible_steps - 1);
     lv_obj_t* label = lv_label_create(screen);
     lv_label_set_text(label, msg);
     lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
-    lv_obj_set_pos(label, 5, 50 + (_gap * _step_count));
+    lv_obj_set_pos(label, 5, 60 + (_gap * row));
+    _labels.push_back(label);
     _step_count++;
 
     lv_refr_now(NULL);

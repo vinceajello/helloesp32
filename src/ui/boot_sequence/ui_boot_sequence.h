@@ -3,6 +3,7 @@
 #include <lvgl.h>
 
 #include <cstdint>
+#include <vector>
 
 class UIBootSequence {
    public:
@@ -12,6 +13,7 @@ class UIBootSequence {
 
     int _step_count = 0;
     const int _gap = 20;
+    static constexpr int _max_visible_steps = 18;
 
     uint32_t green = 0x00FF88;
     uint32_t red = 0xFF0000;
@@ -24,5 +26,6 @@ class UIBootSequence {
     void write_error(const char* msg);
 
    private:
+    std::vector<lv_obj_t*> _labels;
     void _create_step_label(const char* msg, uint32_t color);
 };
