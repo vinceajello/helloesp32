@@ -10,6 +10,7 @@
 #include "internals/mic/mic.h"                  // Microphone (ES8311 ADC)
 #include "internals/pmu/pmu.h"                  // Power Management Unit (PMU) header
 #include "internals/ssd/ssd.h"                  // MicroSD card and setup variables
+#include "internals/touch/touch.h"              // FT3168 capacitive touch & swipe gestures
 #include "internals/wifi/wifi_scan.h"           // WiFi scanning routines
 #include "libraries/graphics/graphics.h"        // Graphics definitions
 #include "libraries/sftp/sftp.h"                // SFTP server over WiFi + mDNS (pix.local)
@@ -18,6 +19,7 @@
 #include "pix/pix.h"                            // Pix agent system prompt
 #include "tools/calendar/calendar.h"            // Google Calendar tools (list_events / create_event / update_event / freebusy_query)
 #include "tools/email/email.h"                  // Gmail IMAP tools (read_latest_emails / read_email / mark_email_as_read)
+#include "tools/images/images.h"                // Nano Banana image generation & editing tools
 #include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
 #include "tools/notes/notes.h"                  // Persistent notes tools (read_note / list_notes / write_note)
 #include "tools/notifications/notifications.h"  // Notifications watchdog & tools (read/remove/clear)
@@ -33,6 +35,7 @@ String TIMEZONE = String("");
 String GEMINI_API_KEY = String("");
 String GEMINI_LIVE_MODEL = String("");
 String GEMINI_LIVE_VOICE = String("");
+String GEMINI_IMAGE_MODEL = String("");
 String GMAIL_EMAIL = String("");
 String GMAIL_APP_PASSWORD = String("");
 String GCAL_CLIENT_ID = String("");
@@ -93,6 +96,11 @@ void setup() {
     boot.step("Initializing Buttons", buttons_ok);
     delay(300);
 
+    // --- INITIALIZE TOUCH ---
+    bool touch_ok = touch_init();
+    boot.step("Initializing Touch", touch_ok);
+    delay(300);
+
     // --- INITIALIZE SSD ---
     bool ssd_ok = ssd_init();
     boot.step("Initializing SSD", ssd_ok);
@@ -146,6 +154,7 @@ void setup() {
     GEMINI_API_KEY = setup_vars["GEMINI_API_KEY"];
     GEMINI_LIVE_MODEL = setup_vars["GEMINI_LIVE_MODEL"];
     GEMINI_LIVE_VOICE = setup_vars["GEMINI_LIVE_VOICE"];
+    GEMINI_IMAGE_MODEL = setup_vars["GEMINI_IMAGE_MODEL"];
     GMAIL_EMAIL = setup_vars["GMAIL_EMAIL"];
     GMAIL_APP_PASSWORD = setup_vars["GMAIL_APP_PASSWORD"];
     GCAL_CLIENT_ID = setup_vars["GCAL_CLIENT_ID"];
@@ -196,6 +205,13 @@ void setup() {
         delay(300);
     }
 
+    // --- INITIALIZE NANO BANANA IMAGE TOOLS (OPTIONAL) ---
+    bool img_ok = image_tools_init(GEMINI_API_KEY, GEMINI_IMAGE_MODEL);
+    if (GEMINI_IMAGE_MODEL.length() > 0) {
+        boot.step("Initializing Images", img_ok);
+        delay(300);
+    }
+
     // --- INITIALIZE GEMINI LIVE ---
     bool gemini_ok = gemini_live_init(GEMINI_API_KEY, GEMINI_LIVE_MODEL, GEMINI_LIVE_VOICE, PIX_SYSTEM_PROMPT);
     boot.step("Initializing Gemini Live", gemini_ok);
@@ -219,6 +235,19 @@ void setup() {
 void loop() {
     // Poll button states
     buttons_update();
+
+    // Poll touch swipe gestures (active when an image is displayed)
+    touch_update();
+    TouchGesture gesture = touch_consume_gesture();
+    if (gesture != TOUCH_GESTURE_NONE && ui_face_is_image_shown()) {
+        if (gesture == TOUCH_SWIPE_LEFT) {
+            show_next_image();
+        } else if (gesture == TOUCH_SWIPE_RIGHT) {
+            show_prev_image();
+        } else if (gesture == TOUCH_SWIPE_UP) {
+            hide_image();
+        }
+    }
 
     // Gemini Live bidirectional audio & state updater (non-blocking)
     gemini_live_update();

@@ -19,7 +19,8 @@ enum UiFaceToolIcon {
     UI_FACE_TOOL_CALENDAR,
     UI_FACE_TOOL_REMINDERS,
     UI_FACE_TOOL_TIMERS,
-    UI_FACE_TOOL_NOTIFICATIONS
+    UI_FACE_TOOL_NOTIFICATIONS,
+    UI_FACE_TOOL_IMAGE
 };
 
 /**
@@ -50,6 +51,29 @@ void ui_face_set_tool_icon(UiFaceToolIcon icon, uint32_t hold_ms = 2000);
  *        Thread-safe (applied on the next ui_face_update() tick).
  */
 void ui_face_set_notification_indicator(bool visible);
+
+/**
+ * @brief Display a full-screen RGB565 (byte-swapped for LV_COLOR_16_SWAP) image overlay.
+ *        Thread-safe: copies pixels into an internal PSRAM buffer and updates on the next ui_face_update().
+ */
+bool ui_face_show_image_rgb565(const uint16_t* pixels, uint16_t width, uint16_t height);
+
+/**
+ * @brief Hide the full-screen image overlay and return to Pix's face.
+ *        Thread-safe (applied on the next ui_face_update() tick).
+ */
+void ui_face_hide_image();
+
+/**
+ * @brief Check whether a full-screen image is currently being displayed.
+ */
+bool ui_face_is_image_shown();
+
+/**
+ * @brief Show or hide the colored listening border around the displayed image.
+ *        Thread-safe (applied on the next ui_face_update() tick).
+ */
+void ui_face_set_image_listening_border(bool visible);
 
 /**
  * @brief Update blinking and sound-wave mouth animations. Call every frame in loop().

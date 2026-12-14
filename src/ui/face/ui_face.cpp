@@ -2,9 +2,14 @@
 
 #include <Arduino.h>
 #include <cmath>
+#include <cstring>
+#include <esp_heap_caps.h>
 #include <esp_random.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 
 #include "icons/tools/tool_icons.h"
+#include "libraries/graphics/graphics.h"
 
 namespace {
 
@@ -34,6 +39,20 @@ static lv_obj_t* s_eye_right = nullptr;
 static lv_obj_t* s_mouth_bars[MOUTH_BAR_COUNT] = {nullptr};
 static lv_obj_t* s_tool_icon_img = nullptr;
 static lv_obj_t* s_notif_dot = nullptr;
+static lv_obj_t* s_image_overlay = nullptr;
+static lv_obj_t* s_image_view = nullptr;
+static lv_obj_t* s_listen_border = nullptr;
+
+static SemaphoreHandle_t s_img_mutex = nullptr;
+static uint16_t* s_img_buf = nullptr;
+static uint16_t s_img_w = 0;
+static uint16_t s_img_h = 0;
+static lv_img_dsc_t s_img_dsc = {};
+static volatile bool s_image_visible = false;
+static bool s_applied_image_visible = false;
+static volatile bool s_image_dirty = false;
+static volatile bool s_listen_border_visible = false;
+static bool s_applied_listen_border_visible = false;
 
 static UiFaceState s_state = UI_FACE_IDLE;
 static UiFaceState s_last_applied_state = UI_FACE_IDLE;
@@ -167,6 +186,7 @@ static void update_mouth(uint32_t now) {
                     case UI_FACE_TOOL_REMINDERS:     src = &icon_reminders; break;
                     case UI_FACE_TOOL_TIMERS:        src = &icon_timers; break;
                     case UI_FACE_TOOL_NOTIFICATIONS: src = &icon_notifications; break;
+                    case UI_FACE_TOOL_IMAGE:         src = &icon_image; break;
                     default: break;
                 }
                 if (src) {
@@ -280,6 +300,30 @@ void ui_face_create(lv_obj_t* parent) {
     }
     s_applied_notif_dot_visible = s_notif_dot_visible;
 
+    // Full-screen image overlay (centered on black, with top-level green listening border)
+    s_image_overlay = lv_obj_create(parent);
+    lv_obj_remove_style_all(s_image_overlay);
+    lv_obj_set_size(s_image_overlay, SCREEN_WIDTH, SCREEN_HEIGHT);
+    lv_obj_set_style_bg_color(s_image_overlay, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_image_overlay, LV_OPA_COVER, 0);
+    lv_obj_center(s_image_overlay);
+    lv_obj_add_flag(s_image_overlay, LV_OBJ_FLAG_HIDDEN);
+
+    s_image_view = lv_img_create(s_image_overlay);
+    lv_obj_center(s_image_view);
+
+    s_listen_border = lv_obj_create(s_image_overlay);
+    lv_obj_remove_style_all(s_listen_border);
+    lv_obj_set_size(s_listen_border, SCREEN_WIDTH, SCREEN_HEIGHT);
+    lv_obj_set_style_bg_opa(s_listen_border, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(s_listen_border, lv_color_hex(COLOR_GREEN), 0);
+    lv_obj_set_style_border_width(s_listen_border, 6, 0);
+    lv_obj_set_style_border_opa(s_listen_border, LV_OPA_COVER, 0);
+    lv_obj_center(s_listen_border);
+    lv_obj_add_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
+    s_applied_image_visible = false;
+    s_applied_listen_border_visible = false;
+
     s_created = true;
     s_last_applied_state = s_state;
     s_blink_phase = BLINK_OPEN;
@@ -305,9 +349,91 @@ void ui_face_set_notification_indicator(bool visible) {
     s_notif_dot_visible = visible;
 }
 
+bool ui_face_show_image_rgb565(const uint16_t* pixels, uint16_t width, uint16_t height) {
+    if (!pixels || width == 0 || height == 0 || width > SCREEN_WIDTH || height > SCREEN_HEIGHT) {
+        return false;
+    }
+    if (s_img_mutex == nullptr) {
+        s_img_mutex = xSemaphoreCreateMutex();
+    }
+    if (s_img_mutex) xSemaphoreTake(s_img_mutex, portMAX_DELAY);
+
+    const size_t max_bytes = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
+    if (s_img_buf == nullptr) {
+        s_img_buf = (uint16_t*)heap_caps_malloc(max_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_img_buf == nullptr) {
+            if (s_img_mutex) xSemaphoreGive(s_img_mutex);
+            return false;
+        }
+    }
+
+    size_t copy_bytes = (size_t)width * height * sizeof(uint16_t);
+    memcpy(s_img_buf, pixels, copy_bytes);
+    s_img_w = width;
+    s_img_h = height;
+    s_image_dirty = true;
+    s_image_visible = true;
+
+    if (s_img_mutex) xSemaphoreGive(s_img_mutex);
+    return true;
+}
+
+void ui_face_hide_image() {
+    s_image_visible = false;
+    s_listen_border_visible = false;
+}
+
+bool ui_face_is_image_shown() {
+    return s_image_visible;
+}
+
+void ui_face_set_image_listening_border(bool visible) {
+    s_listen_border_visible = visible;
+}
+
 void ui_face_update() {
     if (!s_created) {
         return;
+    }
+
+    if (s_image_overlay && s_image_view) {
+        if (s_image_dirty && s_image_visible) {
+            if (s_img_mutex) xSemaphoreTake(s_img_mutex, portMAX_DELAY);
+            if (s_img_buf && s_img_w > 0 && s_img_h > 0) {
+                s_img_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+                s_img_dsc.header.always_zero = 0;
+                s_img_dsc.header.reserved = 0;
+                s_img_dsc.header.w = s_img_w;
+                s_img_dsc.header.h = s_img_h;
+                s_img_dsc.data_size = (uint32_t)s_img_w * s_img_h * sizeof(uint16_t);
+                s_img_dsc.data = (const uint8_t*)s_img_buf;
+                lv_img_set_src(s_image_view, &s_img_dsc);
+                lv_obj_center(s_image_view);
+                lv_obj_invalidate(s_image_view);
+            }
+            s_image_dirty = false;
+            if (s_img_mutex) xSemaphoreGive(s_img_mutex);
+        }
+
+        if (s_image_visible != s_applied_image_visible) {
+            s_applied_image_visible = s_image_visible;
+            if (s_applied_image_visible) {
+                lv_obj_clear_flag(s_image_overlay, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_move_foreground(s_image_overlay);
+            } else {
+                lv_obj_add_flag(s_image_overlay, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        if (s_listen_border && s_listen_border_visible != s_applied_listen_border_visible) {
+            s_applied_listen_border_visible = s_listen_border_visible;
+            if (s_applied_listen_border_visible && s_applied_image_visible) {
+                lv_obj_clear_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_move_foreground(s_listen_border);
+            } else {
+                lv_obj_add_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
     }
 
     if (s_notif_dot && s_notif_dot_visible != s_applied_notif_dot_visible) {

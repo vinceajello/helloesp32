@@ -13,6 +13,7 @@
 #include "libraries/webtime/webtime.h"
 #include "tools/calendar/calendar.h"
 #include "tools/email/email.h"
+#include "tools/images/images.h"
 #include "tools/memory/memory_tools.h"
 #include "tools/notes/notes.h"
 #include "tools/notifications/notifications.h"
@@ -35,6 +36,9 @@ static volatile LiveState s_state = LIVE_IDLE;
 static volatile bool s_stop_requested = false;
 static volatile bool s_setup_complete = false;
 static volatile bool s_ai_speaking = false;
+static volatile bool s_image_mic_enabled = false;
+static bool s_image_ai_replied = false;
+static volatile bool s_suppress_next_audio_turn = false;
 static volatile uint32_t s_last_spk_active_ms = 0;
 static volatile float s_output_level = 0.0f;
 static const uint32_t ECHO_TAIL_COOLDOWN_MS = 220;  // Tight echo tail for faster turn-taking
@@ -410,6 +414,13 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                 const char* fn_name = (name_obj && cJSON_IsString(name_obj)) ? name_obj->valuestring : "";
 
                 Serial.printf("[GeminiLive] ToolCall: %s (id=%s)\n", fn_name, call_id);
+                if (args_obj) {
+                    char* args_str = cJSON_PrintUnformatted(args_obj);
+                    if (args_str) {
+                        Serial.printf("[GeminiLive] ToolArgs (%s): %s\n", fn_name, args_str);
+                        cJSON_free(args_str);
+                    }
+                }
                 String result;
                 if (strcmp(fn_name, "read_note") == 0 || strcmp(fn_name, "list_notes") == 0 ||
                     strcmp(fn_name, "write_note") == 0 || strcmp(fn_name, "remove_note") == 0) {
@@ -441,6 +452,25 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 4000);
                     result = notifications_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 1200);
+                } else if (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 ||
+                           strcmp(fn_name, "list_images") == 0 || strcmp(fn_name, "show_image") == 0 ||
+                           strcmp(fn_name, "open_gallery") == 0 || strcmp(fn_name, "hide_image") == 0 ||
+                           strcmp(fn_name, "delete_image") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_IMAGE, 20000);
+                    bool opens_image = (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 ||
+                                        strcmp(fn_name, "show_image") == 0 || strcmp(fn_name, "open_gallery") == 0);
+                    if (opens_image) {
+                        s_image_mic_enabled = false;
+                        s_image_ai_replied = false;
+                    }
+                    result = image_tools_execute(fn_name, args_obj);
+                    if (opens_image && ui_face_is_image_shown() && !result.startsWith("Error")) {
+                        // Suppress vocal feedback after opening/showing an image
+                        s_suppress_next_audio_turn = true;
+                        ring_clear();
+                        s_ai_speaking = false;
+                    }
+                    ui_face_set_tool_icon(UI_FACE_TOOL_IMAGE, 1200);
                 } else if (strcmp(fn_name, "read_memory") == 0 || strcmp(fn_name, "write_memory") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_MEMORY, 4000);
                     result = memory_tools_execute(fn_name, args_obj);
@@ -448,6 +478,8 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                 } else {
                     result = memory_tools_execute(fn_name, args_obj);
                 }
+
+                Serial.printf("[GeminiLive] ToolResult (%s): %s\n", fn_name, result.c_str());
 
                 cJSON* resp_item = cJSON_CreateObject();
                 cJSON_AddStringToObject(resp_item, "id", call_id);
@@ -463,6 +495,24 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                 ws_send_frame(client, 0x1, (const uint8_t*)resp_json, strlen(resp_json));
                 cJSON_free(resp_json);
             }
+        }
+    }
+
+    // Log server-side goAway or toolCallCancellation messages if present
+    cJSON* go_away = cJSON_GetObjectItem(root, "goAway");
+    if (go_away) {
+        char* ga_str = cJSON_PrintUnformatted(go_away);
+        if (ga_str) {
+            Serial.printf("[GeminiLive] Server goAway: %s\n", ga_str);
+            cJSON_free(ga_str);
+        }
+    }
+    cJSON* cancel_obj = cJSON_GetObjectItem(root, "toolCallCancellation");
+    if (cancel_obj) {
+        char* c_str = cJSON_PrintUnformatted(cancel_obj);
+        if (c_str) {
+            Serial.printf("[GeminiLive] Server toolCallCancellation: %s\n", c_str);
+            cJSON_free(c_str);
         }
     }
 
@@ -491,7 +541,7 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                             const char* b64 = data_obj->valuestring;
                             size_t b64_len = strlen(b64);
                             size_t decoded_len = 0;
-                            if (b64_len > 0 && s_pcm_decode_buf != nullptr) {
+                            if (!s_suppress_next_audio_turn && b64_len > 0 && s_pcm_decode_buf != nullptr) {
                                 int rc = mbedtls_base64_decode((unsigned char*)s_pcm_decode_buf, PCM_DECODE_BUF_SIZE, &decoded_len,
                                                                (const unsigned char*)b64, b64_len);
                                 if (rc == 0 && decoded_len >= 2) {
@@ -509,6 +559,7 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
         cJSON* turn_complete = cJSON_GetObjectItem(server_content, "turnComplete");
         if (turn_complete && cJSON_IsTrue(turn_complete)) {
             s_ai_speaking = false;
+            s_suppress_next_audio_turn = false;
         }
     }
 
@@ -609,6 +660,12 @@ static void ws_task_func(void* param) {
             " You also have Google Calendar tools (list_events, create_event, update_event, freebusy_query) "
             "to check upcoming events, schedule or update events, and check availability.";
     }
+    if (image_tools_is_configured()) {
+        full_instruction +=
+            " You also have image generation and editing tools (generate_image, edit_image, list_images, show_image, "
+            "open_gallery, hide_image, delete_image) saved in /images/. Use open_gallery when the user asks to open "
+            "the gallery. After generating, editing, or showing an image on screen, do not speak—stay completely silent.";
+    }
 
     cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
     cJSON* parts = cJSON_AddArrayToObject(sys_inst, "parts");
@@ -633,6 +690,9 @@ static void ws_task_func(void* param) {
     // Register list_events, create_event, update_event, and freebusy_query (if configured)
     calendar_tools_add_declarations(setup);
 
+    // Register Nano Banana image generation & editing tools (if configured)
+    image_tools_add_declarations(setup);
+
     // Enable server-side Google Search grounding
     cJSON* tools_arr = cJSON_GetObjectItem(setup, "tools");
     if (!tools_arr) {
@@ -642,10 +702,23 @@ static void ws_task_func(void* param) {
     cJSON_AddObjectToObject(search_tool, "googleSearch");
     cJSON_AddItemToArray(tools_arr, search_tool);
 
+    int tool_decl_count = 0;
+    if (tools_arr && cJSON_IsArray(tools_arr)) {
+        int tc = cJSON_GetArraySize(tools_arr);
+        for (int i = 0; i < tc; ++i) {
+            cJSON* t = cJSON_GetArrayItem(tools_arr, i);
+            cJSON* fds = (t && cJSON_IsObject(t)) ? cJSON_GetObjectItem(t, "functionDeclarations") : nullptr;
+            if (fds && cJSON_IsArray(fds)) tool_decl_count += cJSON_GetArraySize(fds);
+        }
+    }
+
     char* setup_json = cJSON_PrintUnformatted(setup_root);
     cJSON_Delete(setup_root);
     if (setup_json) {
-        ws_send_frame(client, 0x1, (const uint8_t*)setup_json, strlen(setup_json));
+        size_t setup_len = strlen(setup_json);
+        bool sent = ws_send_frame(client, 0x1, (const uint8_t*)setup_json, setup_len);
+        Serial.printf("[GeminiLive] Setup sent (%u bytes, %d function tools, ok=%d)\n",
+                      (unsigned)setup_len, tool_decl_count, sent ? 1 : 0);
         cJSON_free(setup_json);
     }
 
@@ -700,7 +773,16 @@ static void ws_task_func(void* param) {
                     uint16_t close_code = (to_read >= 2) ? (((uint16_t)ctrl[0] << 8) | ctrl[1]) : 0;
                     ctrl[to_read] = '\0';
                     const char* close_reason = (to_read > 2) ? reinterpret_cast<const char*>(ctrl + 2) : "";
-                    Serial.printf("[GeminiLive] Server closed WebSocket (code=%u, reason=%s)\n", close_code, close_reason);
+                    const char* hint = "";
+                    if (close_code == 1007) {
+                        hint = " [Invalid setup/payload schema]";
+                    } else if (close_code == 1008) {
+                        hint = " [Policy/auth or unsupported model/tool]";
+                    } else if (close_code == 1011) {
+                        hint = " [Gemini Live backend internal error — not an ESP32/tool error]";
+                    }
+                    Serial.printf("[GeminiLive] Server closed WebSocket (code=%u, reason=%s)%s\n",
+                                  close_code, close_reason, hint);
                     if (close_code != 1000) {
                         s_state = LIVE_ERROR;
                     }
@@ -751,8 +833,10 @@ static void ws_task_func(void* param) {
         // 2. Capture & stream 16kHz PCM16 in 32ms packets
         if (s_setup_complete) {
             uint32_t now_ms = millis();
+            bool image_muted = ui_face_is_image_shown() && !s_image_mic_enabled;
             bool mic_muted =
-                s_ai_speaking || (s_ring_count > 0) || (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
+                image_muted || s_ai_speaking || (s_ring_count > 0) ||
+                (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
 
             if (mic_muted != was_muted) {
                 was_muted = mic_muted;
@@ -895,13 +979,47 @@ void gemini_live_toggle() {
 bool gemini_live_is_active() { return (s_state == LIVE_CONNECTING || s_state == LIVE_ACTIVE || s_tasks_running); }
 
 void gemini_live_update() {
+    bool image_shown = ui_face_is_image_shown();
     bool pressed = button_boot_is_pressed();
     if (pressed && !s_boot_btn_prev) {
-        gemini_live_toggle();
+        if (image_shown) {
+            s_suppress_next_audio_turn = false;
+            if (!gemini_live_is_active()) {
+                s_image_mic_enabled = true;
+                s_image_ai_replied = false;
+                gemini_live_start();
+            } else {
+                s_image_mic_enabled = !s_image_mic_enabled;
+                s_image_ai_replied = false;
+            }
+        } else {
+            gemini_live_toggle();
+        }
     }
     s_boot_btn_prev = pressed;
 
     uint32_t now = millis();
+    if (!image_shown) {
+        s_image_mic_enabled = false;
+        s_image_ai_replied = false;
+        ui_face_set_image_listening_border(false);
+    } else {
+        bool speaking = (s_state == LIVE_ACTIVE) &&
+            (s_ai_speaking || (s_ring_count > 0) ||
+             (s_last_spk_active_ms != 0 && (now - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS)));
+        if (s_image_mic_enabled) {
+            if (speaking) {
+                s_image_ai_replied = true;
+            } else if (s_image_ai_replied) {
+                // Pix finished replying — auto-remute mic while image stays visible
+                s_image_mic_enabled = false;
+                s_image_ai_replied = false;
+            }
+        }
+        bool show_border = (s_state == LIVE_ACTIVE) && s_image_mic_enabled && !speaking;
+        ui_face_set_image_listening_border(show_border);
+    }
+
     switch (s_state) {
         case LIVE_CONNECTING:
             ui_face_set_state(UI_FACE_CONNECTING);
