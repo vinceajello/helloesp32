@@ -6,6 +6,7 @@
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <lvgl.h>
 #include <mbedtls/base64.h>
 
@@ -23,7 +24,15 @@ namespace {
 
 static const char* GEMINI_HOST = "generativelanguage.googleapis.com";
 static const uint16_t HTTPS_PORT = 443;
-static const size_t MAX_HTTP_RESP_BYTES = 4 * 1024 * 1024;  // 4 MB cap in PSRAM
+static const char* CACHE_DIR_PATH = "/images/.cache";
+static const size_t RGB565_FRAME_BYTES = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
+
+enum PendingState {
+    PENDING_NONE = 0,
+    PENDING_CONVERTING,
+    PENDING_READY,
+    PENDING_ERROR
+};
 
 static String s_api_key = "";
 static String s_image_model = "";
@@ -31,6 +40,12 @@ static bool s_configured = false;
 static uint32_t s_next_id = 1;
 static String s_last_image_id = "";
 static SemaphoreHandle_t s_img_tool_mutex = nullptr;
+
+static volatile PendingState s_pending_state = PENDING_NONE;
+static volatile bool s_pending_cancel = false;
+static String s_pending_ext = ".png";
+static String s_pending_error = "";
+static volatile bool s_conv_task_running = false;
 
 static void ensure_mutex() {
     if (s_img_tool_mutex == nullptr) {
@@ -52,8 +67,13 @@ static String sanitize_id(const String& raw_id) {
         char c = s.charAt(i);
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
             out += c;
+        } else if (c == ' ' || c == '.') {
+            if (out.length() > 0 && out.charAt(out.length() - 1) != '_') {
+                out += '_';
+            }
         }
     }
+    while (out.endsWith("_")) out.remove(out.length() - 1);
     if (out.length() > 48) out.remove(48);
     return out;
 }
@@ -223,7 +243,57 @@ static void png_draw_cb(PNGDRAW* pDraw) {
     }
 }
 
-static bool decode_png_and_display(const uint8_t* raw, size_t raw_len) {
+static String cache_path_for_id(const String& id) {
+    return String(CACHE_DIR_PATH) + "/" + id + ".rgb565";
+}
+
+static void save_rgb565_cache(const String& id, const uint16_t* pixels) {
+    if (id.length() == 0 || !pixels) return;
+    if (!SD_MMC.exists(CACHE_DIR_PATH)) {
+        SD_MMC.mkdir(CACHE_DIR_PATH);
+    }
+    String cpath = cache_path_for_id(id);
+    File cf = SD_MMC.open(cpath.c_str(), FILE_WRITE);
+    if (!cf) return;
+    size_t w = cf.write((const uint8_t*)pixels, RGB565_FRAME_BYTES);
+    cf.flush();
+    cf.close();
+    if (w != RGB565_FRAME_BYTES) {
+        SD_MMC.remove(cpath.c_str());
+    }
+}
+
+static bool try_show_from_cache(const String& id) {
+    if (id.length() == 0) return false;
+    String cpath = cache_path_for_id(id);
+    if (!SD_MMC.exists(cpath.c_str())) return false;
+
+    File cf = SD_MMC.open(cpath.c_str(), FILE_READ);
+    if (!cf || cf.isDirectory() || cf.size() != RGB565_FRAME_BYTES) {
+        if (cf) cf.close();
+        return false;
+    }
+
+    uint16_t* buf = (uint16_t*)heap_caps_malloc(RGB565_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        cf.close();
+        return false;
+    }
+
+    uint32_t t0 = millis();
+    size_t rn = cf.read((uint8_t*)buf, RGB565_FRAME_BYTES);
+    cf.close();
+
+    bool shown = (rn == RGB565_FRAME_BYTES) && ui_face_show_image_rgb565(buf, SCREEN_WIDTH, SCREEN_HEIGHT);
+    heap_caps_free(buf);
+    if (shown) {
+        Serial.printf("[Images] Displayed %s from RGB565 cache in %lu ms\n",
+                      id.c_str(), (unsigned long)(millis() - t0));
+    }
+    return shown;
+}
+
+static bool decode_png_and_display(const uint8_t* raw, size_t raw_len, const String& cache_id = "", bool display_now = true) {
     PNG* png = static_cast<PNG*>(heap_caps_malloc(sizeof(PNG), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (!png) {
         Serial.println("[Images] Out of PSRAM for PNG decoder.");
@@ -286,7 +356,10 @@ static bool decode_png_and_display(const uint8_t* raw, size_t raw_len) {
 
     Serial.printf("[Images] Decoded PNG %lux%lu -> %ux%u (cover)\n",
                   (unsigned long)src_w, (unsigned long)src_h, (unsigned)SCREEN_WIDTH, (unsigned)SCREEN_HEIGHT);
-    bool shown = ui_face_show_image_rgb565(out565, SCREEN_WIDTH, SCREEN_HEIGHT);
+    bool shown = display_now ? ui_face_show_image_rgb565(out565, SCREEN_WIDTH, SCREEN_HEIGHT) : true;
+    if (shown && cache_id.length() > 0) {
+        save_rgb565_cache(cache_id, out565);
+    }
     heap_caps_free(out565);
     return shown;
 }
@@ -357,7 +430,7 @@ static int jpeg_out_func(JDEC* jd, void* bitmap, JRECT* rect) {
     return 1;
 }
 
-static bool decode_jpeg_and_display(const uint8_t* raw, size_t raw_len) {
+static bool decode_jpeg_and_display(const uint8_t* raw, size_t raw_len, const String& cache_id = "", bool display_now = true) {
     const size_t work_sz = 4096;
     void* work = heap_caps_malloc(work_sz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!work) return false;
@@ -398,20 +471,23 @@ static bool decode_jpeg_and_display(const uint8_t* raw, size_t raw_len) {
         return false;
     }
 
-    bool shown = ui_face_show_image_rgb565(ctx.dst_buf, SCREEN_WIDTH, SCREEN_HEIGHT);
+    bool shown = display_now ? ui_face_show_image_rgb565(ctx.dst_buf, SCREEN_WIDTH, SCREEN_HEIGHT) : true;
+    if (shown && cache_id.length() > 0) {
+        save_rgb565_cache(cache_id, ctx.dst_buf);
+    }
     heap_caps_free(ctx.dst_buf);
     return shown;
 }
 
-static bool decode_and_display_buffer(const uint8_t* raw, size_t raw_len) {
+static bool decode_and_display_buffer(const uint8_t* raw, size_t raw_len, const String& cache_id = "", bool display_now = true) {
     if (!raw || raw_len < 8) return false;
     // PNG magic: 89 50 4E 47
     if (raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47) {
-        return decode_png_and_display(raw, raw_len);
+        return decode_png_and_display(raw, raw_len, cache_id, display_now);
     }
     // JPEG magic: FF D8
     if (raw[0] == 0xFF && raw[1] == 0xD8) {
-        return decode_jpeg_and_display(raw, raw_len);
+        return decode_jpeg_and_display(raw, raw_len, cache_id, display_now);
     }
     Serial.println("[Images] Unsupported image format (expected PNG or JPEG).");
     return false;
@@ -445,24 +521,29 @@ static bool https_read_line(WiFiClientSecure& client, String& line, uint32_t tim
 static bool https_read_exact_to_file(WiFiClientSecure& client, size_t nbytes, File& out_f, size_t& total_written, uint32_t timeout_ms = 45000) {
     size_t got = 0;
     uint32_t start = millis();
-    uint8_t tmp[1024];
+    uint8_t* tmp = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!tmp) return false;
     while (got < nbytes && (millis() - start < timeout_ms)) {
         int avail = client.available();
         if (avail > 0) {
             size_t want = nbytes - got;
-            if (want > sizeof(tmp)) want = sizeof(tmp);
+            if (want > 4096) want = 4096;
             int r = client.read(tmp, want);
             if (r > 0) {
-                if (out_f.write(tmp, (size_t)r) != (size_t)r) return false;
+                if (out_f.write(tmp, (size_t)r) != (size_t)r) {
+                    heap_caps_free(tmp);
+                    return false;
+                }
                 got += (size_t)r;
                 total_written += (size_t)r;
                 start = millis();
             }
         } else {
             if (!client.connected()) break;
-            vTaskDelay(pdMS_TO_TICKS(2));
+            vTaskDelay(pdMS_TO_TICKS(1));
         }
     }
+    heap_caps_free(tmp);
     return (got == nbytes);
 }
 
@@ -706,18 +787,36 @@ static String extract_error_msg_from_file(int http_code) {
     return "Error: Gemini image API returned HTTP " + String(http_code);
 }
 
-static String save_and_show_from_response_file() {
+static void cleanup_pending_files() {
+    if (SD_MMC.exists(RESP_TMP_PATH)) SD_MMC.remove(RESP_TMP_PATH);
+    if (SD_MMC.exists("/images/.pending.png")) SD_MMC.remove("/images/.pending.png");
+    if (SD_MMC.exists("/images/.pending.jpg")) SD_MMC.remove("/images/.pending.jpg");
+    String pcache = cache_path_for_id(".pending");
+    if (SD_MMC.exists(pcache.c_str())) SD_MMC.remove(pcache.c_str());
+}
+
+static void pending_convert_task(void* /*param*/) {
+    uint32_t t0 = millis();
     File rf = SD_MMC.open(RESP_TMP_PATH, FILE_READ);
     if (!rf || rf.isDirectory()) {
         if (rf) rf.close();
-        return "Error: temporary response file missing.";
+        s_pending_error = "Temporary response file missing.";
+        s_pending_state = PENDING_ERROR;
+        s_conv_task_running = false;
+        vTaskDelete(nullptr);
+        return;
     }
 
     if (!file_find_substr(rf, "\"inlineData\"")) {
         rf.seek(0);
         if (!file_find_substr(rf, "\"inline_data\"")) {
             rf.close();
-            return "Error: model did not return an image.";
+            SD_MMC.remove(RESP_TMP_PATH);
+            s_pending_error = "Model did not return an image.";
+            s_pending_state = PENDING_ERROR;
+            s_conv_task_running = false;
+            vTaskDelete(nullptr);
+            return;
         }
     }
 
@@ -733,51 +832,74 @@ static String save_and_show_from_response_file() {
     rf.seek(after_inline);
     if (!file_find_substr(rf, "\"data\"")) {
         rf.close();
-        return "Error: model response missing image data field.";
+        SD_MMC.remove(RESP_TMP_PATH);
+        s_pending_error = "Model response missing image data field.";
+        s_pending_state = PENDING_ERROR;
+        s_conv_task_running = false;
+        vTaskDelete(nullptr);
+        return;
     }
-    // Seek to opening quote of base64 value
     while (rf.available()) {
         int c = rf.read();
         if (c == '"') break;
     }
 
-    scan_existing_max_id();
-    String id = "img_" + String(s_next_id++);
     String ext = (mime.indexOf("jpeg") >= 0 || mime.indexOf("jpg") >= 0) ? ".jpg" : ".png";
-    String path = String(IMAGES_DIR_PATH) + "/" + id + ext;
+    String pending_path = String(IMAGES_DIR_PATH) + "/.pending" + ext;
+    if (SD_MMC.exists(pending_path.c_str())) SD_MMC.remove(pending_path.c_str());
 
-    File wf = SD_MMC.open(path.c_str(), FILE_WRITE);
-    if (!wf) {
+    File wf = SD_MMC.open(pending_path.c_str(), FILE_WRITE);
+    uint8_t* read_buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t* b64_buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    uint8_t* dec_buf = (uint8_t*)heap_caps_malloc(3100, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+
+    if (!wf || !read_buf || !b64_buf || !dec_buf) {
+        if (wf) wf.close();
+        if (read_buf) heap_caps_free(read_buf);
+        if (b64_buf) heap_caps_free(b64_buf);
+        if (dec_buf) heap_caps_free(dec_buf);
         rf.close();
-        return "Error: failed to open " + path + " for writing.";
+        cleanup_pending_files();
+        s_pending_error = "Out of PSRAM or SD error during background decode.";
+        s_pending_state = PENDING_ERROR;
+        s_conv_task_running = false;
+        vTaskDelete(nullptr);
+        return;
     }
 
-    uint8_t b64_buf[1024];
-    uint8_t dec_buf[780];
     size_t b64_fill = 0;
     size_t total_dec = 0;
     bool ok = true;
+    bool done_b64 = false;
 
-    while (rf.available()) {
-        int c = rf.read();
-        if (c < 0 || c == '"') break;
-        if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
-        b64_buf[b64_fill++] = (uint8_t)c;
-        if (b64_fill == sizeof(b64_buf)) {
-            size_t out_n = 0;
-            if (mbedtls_base64_decode(dec_buf, sizeof(dec_buf), &out_n, b64_buf, b64_fill) != 0 ||
-                wf.write(dec_buf, out_n) != out_n) {
-                ok = false;
+    while (!done_b64 && !s_pending_cancel && rf.available()) {
+        size_t rn = rf.read(read_buf, 4096);
+        if (rn == 0) break;
+        for (size_t i = 0; i < rn; ++i) {
+            uint8_t c = read_buf[i];
+            if (c == '"') {
+                done_b64 = true;
                 break;
             }
-            total_dec += out_n;
-            b64_fill = 0;
+            if (c == ' ' || c == '\r' || c == '\n' || c == '\t') continue;
+            b64_buf[b64_fill++] = c;
+            if (b64_fill == 4096) {
+                size_t out_n = 0;
+                if (mbedtls_base64_decode(dec_buf, 3100, &out_n, b64_buf, b64_fill) != 0 ||
+                    wf.write(dec_buf, out_n) != out_n) {
+                    ok = false;
+                    done_b64 = true;
+                    break;
+                }
+                total_dec += out_n;
+                b64_fill = 0;
+            }
         }
     }
 
-    if (ok && b64_fill > 0) {
+    if (ok && !s_pending_cancel && b64_fill > 0) {
         size_t out_n = 0;
-        if (mbedtls_base64_decode(dec_buf, sizeof(dec_buf), &out_n, b64_buf, b64_fill) != 0 ||
+        if (mbedtls_base64_decode(dec_buf, 3100, &out_n, b64_buf, b64_fill) != 0 ||
             wf.write(dec_buf, out_n) != out_n) {
             ok = false;
         } else {
@@ -785,27 +907,40 @@ static String save_and_show_from_response_file() {
         }
     }
 
+    heap_caps_free(read_buf);
+    heap_caps_free(b64_buf);
+    heap_caps_free(dec_buf);
     rf.close();
     wf.flush();
     wf.close();
     SD_MMC.remove(RESP_TMP_PATH);
 
-    if (!ok || total_dec == 0) {
-        SD_MMC.remove(path.c_str());
-        return "Error: failed to decode/save base64 image.";
+    if (s_pending_cancel) {
+        cleanup_pending_files();
+        s_pending_state = PENDING_NONE;
+        s_conv_task_running = false;
+        vTaskDelete(nullptr);
+        return;
     }
 
-    s_last_image_id = id;
+    if (!ok || total_dec == 0) {
+        cleanup_pending_files();
+        s_pending_error = "Failed to base64-decode image.";
+        s_pending_state = PENDING_ERROR;
+        s_conv_task_running = false;
+        vTaskDelete(nullptr);
+        return;
+    }
 
-    // Load saved image into PSRAM and display (now that no HTTP/upload buffers are allocated)
-    File img_f = SD_MMC.open(path.c_str(), FILE_READ);
-    bool shown = false;
+    // Pre-convert PNG/JPEG -> 368x448 cover RGB565 cache in background (without touching screen yet)
+    File img_f = SD_MMC.open(pending_path.c_str(), FILE_READ);
+    bool cached = false;
     if (img_f && !img_f.isDirectory()) {
         size_t fsz = img_f.size();
         uint8_t* raw = (uint8_t*)heap_caps_malloc(fsz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (raw) {
             size_t rn = img_f.read(raw, fsz);
-            shown = decode_and_display_buffer(raw, rn);
+            cached = decode_and_display_buffer(raw, rn, ".pending", false);
             heap_caps_free(raw);
         }
         img_f.close();
@@ -813,13 +948,47 @@ static String save_and_show_from_response_file() {
         img_f.close();
     }
 
-    Serial.printf("[Images] Saved %s (%u bytes, mime=%s, shown=%d)\n",
-                  path.c_str(), (unsigned)total_dec, mime.c_str(), shown ? 1 : 0);
-
-    if (!shown) {
-        return "Image saved as " + id + " (" + path + "), but failed to display on screen.";
+    if (s_pending_cancel) {
+        cleanup_pending_files();
+        s_pending_state = PENDING_NONE;
+        s_conv_task_running = false;
+        vTaskDelete(nullptr);
+        return;
     }
-    return "Image " + id + " is now displayed on screen. Do not speak; stay completely silent.";
+
+    if (!cached) {
+        cleanup_pending_files();
+        s_pending_error = "Failed to decode image to RGB565 cache.";
+        s_pending_state = PENDING_ERROR;
+        s_conv_task_running = false;
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    s_pending_ext = ext;
+    s_pending_state = PENDING_READY;
+    Serial.printf("[Images] Background conversion ready (%s, %u bytes, %lu ms)\n",
+                  ext.c_str(), (unsigned)total_dec, (unsigned long)(millis() - t0));
+    s_conv_task_running = false;
+    vTaskDelete(nullptr);
+}
+
+static String start_background_conversion() {
+    s_pending_cancel = false;
+    s_pending_error = "";
+    s_pending_state = PENDING_CONVERTING;
+    s_conv_task_running = true;
+
+    BaseType_t ok = xTaskCreatePinnedToCore(pending_convert_task, "img_conv", 8192, nullptr, 1, nullptr, 0);
+    if (ok != pdPASS) {
+        s_conv_task_running = false;
+        s_pending_state = PENDING_ERROR;
+        s_pending_error = "Failed to start background conversion task.";
+        cleanup_pending_files();
+        return "Error: failed to start background image conversion.";
+    }
+
+    return "Image generated and is converting in the background. Ask the user what name they want to save it as, then call save_image with that name.";
 }
 
 static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
@@ -907,6 +1076,7 @@ String generate_image(const String& prompt, const String& aspect_ratio) {
     body += "}}";
 
     ensure_mutex();
+    image_tools_discard_pending();
     if (s_img_tool_mutex) xSemaphoreTake(s_img_tool_mutex, portMAX_DELAY);
 
     Serial.printf("[Images] Generating with model=%s, prompt=\"%s\"\n",
@@ -927,8 +1097,8 @@ String generate_image(const String& prompt, const String& aspect_ratio) {
         SD_MMC.remove(RESP_TMP_PATH);
         Serial.printf("[Images] generate_image failed: %s\n", result.c_str());
     } else {
-        Serial.printf("[Images] Response HTTP %d (%u bytes)\n", code, (unsigned)resp_bytes);
-        result = save_and_show_from_response_file();
+        Serial.printf("[Images] Response HTTP %d (%u bytes) — starting background conversion\n", code, (unsigned)resp_bytes);
+        result = start_background_conversion();
     }
 
     if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
@@ -946,6 +1116,7 @@ String edit_image(const String& instruction, const String& image_id) {
     }
 
     ensure_mutex();
+    image_tools_discard_pending();
     if (s_img_tool_mutex) xSemaphoreTake(s_img_tool_mutex, portMAX_DELAY);
 
     String target_id = sanitize_id(image_id);
@@ -996,12 +1167,111 @@ String edit_image(const String& instruction, const String& image_id) {
         SD_MMC.remove(RESP_TMP_PATH);
         Serial.printf("[Images] edit_image failed: %s\n", result.c_str());
     } else {
-        Serial.printf("[Images] Edit response HTTP %d (%u bytes)\n", code, (unsigned)resp_bytes);
-        result = save_and_show_from_response_file();
+        Serial.printf("[Images] Edit response HTTP %d (%u bytes) — starting background conversion\n", code, (unsigned)resp_bytes);
+        result = start_background_conversion();
     }
 
     if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
     return result;
+}
+
+void image_tools_discard_pending() {
+    if (s_conv_task_running || s_pending_state == PENDING_CONVERTING) {
+        s_pending_cancel = true;
+        uint32_t waited = 0;
+        while (s_conv_task_running && waited < 5000) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+            waited += 25;
+        }
+    }
+    ensure_mutex();
+    if (s_img_tool_mutex) xSemaphoreTake(s_img_tool_mutex, portMAX_DELAY);
+    cleanup_pending_files();
+    s_pending_state = PENDING_NONE;
+    s_pending_cancel = false;
+    s_pending_error = "";
+    if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
+}
+
+String save_image(const String& name) {
+    String clean = sanitize_id(name);
+    if (clean.length() == 0) {
+        return "Error: please provide a valid image name.";
+    }
+
+    // Wait if background conversion is still running (usually already finished while user spoke)
+    uint32_t waited = 0;
+    while (s_pending_state == PENDING_CONVERTING && waited < 20000) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        waited += 50;
+    }
+
+    ensure_mutex();
+    if (s_img_tool_mutex) xSemaphoreTake(s_img_tool_mutex, portMAX_DELAY);
+
+    if (s_pending_state == PENDING_ERROR) {
+        String err = s_pending_error.length() > 0 ? s_pending_error : "Background conversion failed.";
+        cleanup_pending_files();
+        s_pending_state = PENDING_NONE;
+        if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
+        return "Error: " + err;
+    }
+
+    if (s_pending_state != PENDING_READY) {
+        if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
+        return "Error: no pending generated or edited image to save.";
+    }
+
+    // Overwrite any existing image & cache with the same name
+    String old_png = String(IMAGES_DIR_PATH) + "/" + clean + ".png";
+    String old_jpg = String(IMAGES_DIR_PATH) + "/" + clean + ".jpg";
+    String old_jpeg = String(IMAGES_DIR_PATH) + "/" + clean + ".jpeg";
+    String dst_cache = cache_path_for_id(clean);
+    if (SD_MMC.exists(old_png.c_str())) SD_MMC.remove(old_png.c_str());
+    if (SD_MMC.exists(old_jpg.c_str())) SD_MMC.remove(old_jpg.c_str());
+    if (SD_MMC.exists(old_jpeg.c_str())) SD_MMC.remove(old_jpeg.c_str());
+    if (SD_MMC.exists(dst_cache.c_str())) SD_MMC.remove(dst_cache.c_str());
+
+    String src_img = String(IMAGES_DIR_PATH) + "/.pending" + s_pending_ext;
+    String dst_img = String(IMAGES_DIR_PATH) + "/" + clean + s_pending_ext;
+    String src_cache = cache_path_for_id(".pending");
+
+    bool renamed_img = SD_MMC.rename(src_img.c_str(), dst_img.c_str());
+    bool renamed_cache = SD_MMC.rename(src_cache.c_str(), dst_cache.c_str());
+    s_pending_state = PENDING_NONE;
+
+    if (!renamed_img) {
+        cleanup_pending_files();
+        if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
+        return "Error: failed to save image as '" + clean + "'.";
+    }
+
+    s_last_image_id = clean;
+    bool shown = renamed_cache && try_show_from_cache(clean);
+    if (!shown) {
+        // Fallback: decode directly if cache rename failed
+        File f = SD_MMC.open(dst_img.c_str(), FILE_READ);
+        if (f && !f.isDirectory()) {
+            size_t fsz = f.size();
+            uint8_t* raw = (uint8_t*)heap_caps_malloc(fsz, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (raw) {
+                size_t rn = f.read(raw, fsz);
+                shown = decode_and_display_buffer(raw, rn, clean, true);
+                heap_caps_free(raw);
+            }
+            f.close();
+        } else if (f) {
+            f.close();
+        }
+    }
+
+    Serial.printf("[Images] Saved pending image as %s (shown=%d)\n", dst_img.c_str(), shown ? 1 : 0);
+    if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
+
+    if (!shown) {
+        return "Image saved as " + clean + ", but failed to display on screen.";
+    }
+    return "Image saved as " + clean + " and displayed on screen.";
 }
 
 String list_images() {
@@ -1025,7 +1295,7 @@ String list_images() {
             if (slash >= 0) fname = fname.substring(slash + 1);
             String lower = fname;
             lower.toLowerCase();
-            if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+            if (!fname.startsWith(".") && (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) {
                 int dot = fname.lastIndexOf('.');
                 String id = (dot > 0) ? fname.substring(0, dot) : fname;
                 ++count;
@@ -1054,6 +1324,13 @@ String show_image(const String& image_id) {
         return "Error: missing image_id.";
     }
 
+    // Fast path: display pre-resized 368x448 RGB565 cache (~35 ms)
+    if (try_show_from_cache(target_id)) {
+        s_last_image_id = target_id;
+        if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
+        return "Image " + target_id + " is now displayed on screen. Do not speak; stay completely silent.";
+    }
+
     String path, mime;
     if (!resolve_image_file(target_id, path, mime)) {
         if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
@@ -1077,7 +1354,7 @@ String show_image(const String& image_id) {
     size_t read_n = f.read(raw, fsize);
     f.close();
 
-    bool shown = decode_and_display_buffer(raw, read_n);
+    bool shown = decode_and_display_buffer(raw, read_n, target_id);
     heap_caps_free(raw);
 
     if (shown) {
@@ -1188,6 +1465,10 @@ bool delete_image(const String& image_id) {
     bool ok = false;
     if (resolve_image_file(clean, path, mime)) {
         ok = SD_MMC.remove(path.c_str());
+        String cpath = cache_path_for_id(clean);
+        if (SD_MMC.exists(cpath.c_str())) {
+            SD_MMC.remove(cpath.c_str());
+        }
         if (ok && s_last_image_id == clean) {
             s_last_image_id = "";
             ui_face_hide_image();
@@ -1315,11 +1596,33 @@ void image_tools_add_declarations(cJSON* setup_obj) {
         cJSON_AddObjectToObject(params, "properties");
         cJSON_AddItemToArray(decls, fn);
     }
+
+    // 8. save_image
+    {
+        cJSON* fn = cJSON_CreateObject();
+        cJSON_AddStringToObject(fn, "name", "save_image");
+        cJSON_AddStringToObject(fn, "description",
+                                "Save the newly generated or edited image under the user's chosen name and display it on screen.");
+        cJSON* params = cJSON_AddObjectToObject(fn, "parameters");
+        cJSON_AddStringToObject(params, "type", "OBJECT");
+        cJSON* props = cJSON_AddObjectToObject(params, "properties");
+
+        cJSON* p_name = cJSON_AddObjectToObject(props, "name");
+        cJSON_AddStringToObject(p_name, "type", "STRING");
+        cJSON_AddStringToObject(p_name, "description", "The name chosen by the user for saving the image (e.g. 'space_cat').");
+
+        cJSON* req = cJSON_AddArrayToObject(params, "required");
+        cJSON_AddItemToArray(req, cJSON_CreateString("name"));
+        cJSON_AddItemToArray(decls, fn);
+    }
 }
 
 String image_tools_execute(const char* name, cJSON* args) {
     if (!name) return "Error: missing tool name";
 
+    if (strcmp(name, "save_image") == 0) {
+        return save_image(get_json_str(args, "name"));
+    }
     if (strcmp(name, "open_gallery") == 0) {
         return open_gallery();
     }

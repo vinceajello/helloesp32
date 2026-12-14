@@ -36,9 +36,6 @@ static volatile LiveState s_state = LIVE_IDLE;
 static volatile bool s_stop_requested = false;
 static volatile bool s_setup_complete = false;
 static volatile bool s_ai_speaking = false;
-static volatile bool s_image_mic_enabled = false;
-static bool s_image_ai_replied = false;
-static volatile bool s_suppress_next_audio_turn = false;
 static volatile uint32_t s_last_spk_active_ms = 0;
 static volatile float s_output_level = 0.0f;
 static const uint32_t ECHO_TAIL_COOLDOWN_MS = 220;  // Tight echo tail for faster turn-taking
@@ -451,22 +448,19 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 4000);
                     result = notifications_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 1200);
-                } else if (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 || strcmp(fn_name, "list_images") == 0 ||
-                           strcmp(fn_name, "show_image") == 0 || strcmp(fn_name, "open_gallery") == 0 || strcmp(fn_name, "hide_image") == 0 ||
-                           strcmp(fn_name, "delete_image") == 0) {
+                } else if (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 || strcmp(fn_name, "save_image") == 0 ||
+                           strcmp(fn_name, "list_images") == 0 || strcmp(fn_name, "show_image") == 0 || strcmp(fn_name, "open_gallery") == 0 ||
+                           strcmp(fn_name, "hide_image") == 0 || strcmp(fn_name, "delete_image") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_IMAGE, 20000);
-                    bool opens_image = (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 ||
-                                        strcmp(fn_name, "show_image") == 0 || strcmp(fn_name, "open_gallery") == 0);
-                    if (opens_image) {
-                        s_image_mic_enabled = false;
-                        s_image_ai_replied = false;
-                    }
+                    bool stops_session = (strcmp(fn_name, "save_image") == 0 || strcmp(fn_name, "show_image") == 0 ||
+                                          strcmp(fn_name, "open_gallery") == 0);
                     result = image_tools_execute(fn_name, args_obj);
-                    if (opens_image && ui_face_is_image_shown() && !result.startsWith("Error")) {
-                        // Suppress vocal feedback after opening/showing an image
-                        s_suppress_next_audio_turn = true;
+                    if (stops_session && ui_face_is_image_shown() && !result.startsWith("Error")) {
+                        // Stop Pix listening cleanly when an image/gallery is displayed
                         ring_clear();
                         s_ai_speaking = false;
+                        s_stop_requested = true;
+                        Serial.println("[GeminiLive] Image displayed — stopping session.");
                     }
                     ui_face_set_tool_icon(UI_FACE_TOOL_IMAGE, 1200);
                 } else if (strcmp(fn_name, "read_memory") == 0 || strcmp(fn_name, "write_memory") == 0) {
@@ -490,7 +484,9 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
             char* resp_json = cJSON_PrintUnformatted(resp_root);
             cJSON_Delete(resp_root);
             if (resp_json) {
-                ws_send_frame(client, 0x1, (const uint8_t*)resp_json, strlen(resp_json));
+                if (!s_stop_requested) {
+                    ws_send_frame(client, 0x1, (const uint8_t*)resp_json, strlen(resp_json));
+                }
                 cJSON_free(resp_json);
             }
         }
@@ -539,7 +535,7 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                             const char* b64 = data_obj->valuestring;
                             size_t b64_len = strlen(b64);
                             size_t decoded_len = 0;
-                            if (!s_suppress_next_audio_turn && b64_len > 0 && s_pcm_decode_buf != nullptr) {
+                            if (b64_len > 0 && s_pcm_decode_buf != nullptr) {
                                 int rc = mbedtls_base64_decode((unsigned char*)s_pcm_decode_buf, PCM_DECODE_BUF_SIZE, &decoded_len,
                                                                (const unsigned char*)b64, b64_len);
                                 if (rc == 0 && decoded_len >= 2) {
@@ -557,7 +553,6 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
         cJSON* turn_complete = cJSON_GetObjectItem(server_content, "turnComplete");
         if (turn_complete && cJSON_IsTrue(turn_complete)) {
             s_ai_speaking = false;
-            s_suppress_next_audio_turn = false;
         }
     }
 
@@ -660,9 +655,10 @@ static void ws_task_func(void* param) {
     }
     if (image_tools_is_configured()) {
         full_instruction +=
-            " You also have image generation and editing tools (generate_image, edit_image, list_images, show_image, "
-            "open_gallery, hide_image, delete_image) saved in /images/. Use open_gallery when the user asks to open "
-            "the gallery. After generating, editing, or showing an image on screen, do not speak—stay completely silent.";
+            " You also have image generation and editing tools (generate_image, edit_image, save_image, list_images, "
+            "show_image, open_gallery, hide_image, delete_image) saved in /images/. Use open_gallery when the user asks "
+            "to open the gallery. After generate_image or edit_image succeeds, always ask the user what name they want "
+            "to save the image under, and once they reply, call save_image with that name.";
     }
 
     cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
@@ -829,9 +825,8 @@ static void ws_task_func(void* param) {
         // 2. Capture & stream 16kHz PCM16 in 32ms packets
         if (s_setup_complete) {
             uint32_t now_ms = millis();
-            bool image_muted = ui_face_is_image_shown() && !s_image_mic_enabled;
-            bool mic_muted = image_muted || s_ai_speaking || (s_ring_count > 0) ||
-                             (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
+            bool mic_muted =
+                s_ai_speaking || (s_ring_count > 0) || (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
 
             if (mic_muted != was_muted) {
                 was_muted = mic_muted;
@@ -881,6 +876,7 @@ static void ws_task_func(void* param) {
     }
 
     ring_clear();
+    image_tools_discard_pending();
     if (s_state != LIVE_ERROR) {
         s_state = LIVE_IDLE;
     }
@@ -974,45 +970,17 @@ void gemini_live_toggle() {
 bool gemini_live_is_active() { return (s_state == LIVE_CONNECTING || s_state == LIVE_ACTIVE || s_tasks_running); }
 
 void gemini_live_update() {
-    bool image_shown = ui_face_is_image_shown();
     bool pressed = button_boot_is_pressed();
     if (pressed && !s_boot_btn_prev) {
-        if (image_shown) {
-            s_suppress_next_audio_turn = false;
-            if (!gemini_live_is_active()) {
-                s_image_mic_enabled = true;
-                s_image_ai_replied = false;
-                gemini_live_start();
-            } else {
-                s_image_mic_enabled = !s_image_mic_enabled;
-                s_image_ai_replied = false;
-            }
-        } else {
-            gemini_live_toggle();
-        }
+        gemini_live_toggle();
     }
     s_boot_btn_prev = pressed;
 
     uint32_t now = millis();
-    if (!image_shown) {
-        s_image_mic_enabled = false;
-        s_image_ai_replied = false;
-        ui_face_set_image_listening_border(false);
-    } else {
-        bool speaking = (s_state == LIVE_ACTIVE) &&
-                        (s_ai_speaking || (s_ring_count > 0) || (s_last_spk_active_ms != 0 && (now - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS)));
-        if (s_image_mic_enabled) {
-            if (speaking) {
-                s_image_ai_replied = true;
-            } else if (s_image_ai_replied) {
-                // Pix finished replying — auto-remute mic while image stays visible
-                s_image_mic_enabled = false;
-                s_image_ai_replied = false;
-            }
-        }
-        bool show_border = (s_state == LIVE_ACTIVE) && s_image_mic_enabled && !speaking;
-        ui_face_set_image_listening_border(show_border);
-    }
+    bool image_shown = ui_face_is_image_shown();
+    bool speaking = (s_state == LIVE_ACTIVE) &&
+                    (s_ai_speaking || (s_ring_count > 0) || (s_last_spk_active_ms != 0 && (now - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS)));
+    ui_face_set_image_listening_border(image_shown && s_state == LIVE_ACTIVE && !speaking);
 
     switch (s_state) {
         case LIVE_CONNECTING:

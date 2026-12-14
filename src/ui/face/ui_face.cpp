@@ -1,12 +1,13 @@
 #include "ui/face/ui_face.h"
 
 #include <Arduino.h>
-#include <cmath>
-#include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+
+#include <cmath>
+#include <cstring>
 
 #include "icons/tools/tool_icons.h"
 #include "libraries/graphics/graphics.h"
@@ -31,8 +32,8 @@ static const int16_t MOUTH_Y_OFFSET = 76;
 // Colors
 static const uint32_t COLOR_WHITE = 0xFFFFFF;
 static const uint32_t COLOR_GREEN = 0x00FF88;
-static const uint32_t COLOR_CYAN  = 0x00E5FF;
-static const uint32_t COLOR_RED   = 0xFF5252;
+static const uint32_t COLOR_CYAN = 0x00E5FF;
+static const uint32_t COLOR_RED = 0xFF5252;
 
 static lv_obj_t* s_eye_left = nullptr;
 static lv_obj_t* s_eye_right = nullptr;
@@ -51,6 +52,8 @@ static lv_img_dsc_t s_img_dsc = {};
 static volatile bool s_image_visible = false;
 static bool s_applied_image_visible = false;
 static volatile bool s_image_dirty = false;
+static uint32_t s_last_applied_eye_color = COLOR_WHITE;
+static uint32_t s_applied_border_color = COLOR_GREEN;
 static volatile bool s_listen_border_visible = false;
 static bool s_applied_listen_border_visible = false;
 
@@ -66,12 +69,7 @@ static float s_smoothed_level = 0.0f;
 static bool s_created = false;
 
 // Blink state machine
-enum BlinkPhase {
-    BLINK_OPEN = 0,
-    BLINK_CLOSING,
-    BLINK_HOLD_CLOSED,
-    BLINK_OPENING
-};
+enum BlinkPhase { BLINK_OPEN = 0, BLINK_CLOSING, BLINK_HOLD_CLOSED, BLINK_OPENING };
 static BlinkPhase s_blink_phase = BLINK_OPEN;
 static uint32_t s_blink_phase_start = 0;
 static uint32_t s_next_blink_ms = 0;
@@ -79,9 +77,7 @@ static int16_t s_current_eye_h = EYE_HEIGHT;
 static uint32_t s_last_wave_ms = 0;
 static float s_wave_phase = 0.0f;
 
-static uint32_t next_blink_delay() {
-    return 2400 + (esp_random() % 2800);
-}
+static uint32_t next_blink_delay() { return 2400 + (esp_random() % 2800); }
 
 static uint32_t get_eye_color(UiFaceState state) {
     switch (state) {
@@ -114,14 +110,14 @@ static lv_obj_t* create_pixel_box(lv_obj_t* parent, int16_t w, int16_t h, int16_
 static void set_eyes_height(int16_t h) {
     if (h == s_current_eye_h) return;
     s_current_eye_h = h;
-    if (s_eye_left)  lv_obj_set_height(s_eye_left, h);
+    if (s_eye_left) lv_obj_set_height(s_eye_left, h);
     if (s_eye_right) lv_obj_set_height(s_eye_right, h);
 }
 
 static void update_blink(uint32_t now) {
     const uint32_t CLOSE_MS = 65;
-    const uint32_t HOLD_MS  = 55;
-    const uint32_t OPEN_MS  = 75;
+    const uint32_t HOLD_MS = 55;
+    const uint32_t OPEN_MS = 75;
 
     switch (s_blink_phase) {
         case BLINK_OPEN:
@@ -179,15 +175,32 @@ static void update_mouth(uint32_t now) {
             if (active_icon != s_applied_tool_icon) {
                 const lv_img_dsc_t* src = nullptr;
                 switch (active_icon) {
-                    case UI_FACE_TOOL_NOTES:    src = &icon_notes; break;
-                    case UI_FACE_TOOL_EMAIL:    src = &icon_email; break;
-                    case UI_FACE_TOOL_MEMORY:   src = &icon_memory; break;
-                    case UI_FACE_TOOL_CALENDAR:      src = &icon_calendar; break;
-                    case UI_FACE_TOOL_REMINDERS:     src = &icon_reminders; break;
-                    case UI_FACE_TOOL_TIMERS:        src = &icon_timers; break;
-                    case UI_FACE_TOOL_NOTIFICATIONS: src = &icon_notifications; break;
-                    case UI_FACE_TOOL_IMAGE:         src = &icon_image; break;
-                    default: break;
+                    case UI_FACE_TOOL_NOTES:
+                        src = &icon_notes;
+                        break;
+                    case UI_FACE_TOOL_EMAIL:
+                        src = &icon_email;
+                        break;
+                    case UI_FACE_TOOL_MEMORY:
+                        src = &icon_memory;
+                        break;
+                    case UI_FACE_TOOL_CALENDAR:
+                        src = &icon_calendar;
+                        break;
+                    case UI_FACE_TOOL_REMINDERS:
+                        src = &icon_reminders;
+                        break;
+                    case UI_FACE_TOOL_TIMERS:
+                        src = &icon_timers;
+                        break;
+                    case UI_FACE_TOOL_NOTIFICATIONS:
+                        src = &icon_notifications;
+                        break;
+                    case UI_FACE_TOOL_IMAGE:
+                        src = &icon_image;
+                        break;
+                    default:
+                        break;
                 }
                 if (src) {
                     lv_img_set_src(s_tool_icon_img, src);
@@ -219,7 +232,7 @@ static void update_mouth(uint32_t now) {
     if (target > s_smoothed_level) {
         s_smoothed_level = s_smoothed_level * 0.4f + target * 0.6f;  // Fast attack
     } else {
-        s_smoothed_level = s_smoothed_level * 0.72f + target * 0.28f; // Smooth decay
+        s_smoothed_level = s_smoothed_level * 0.72f + target * 0.28f;  // Smooth decay
     }
 
     bool show_mouth = (s_state == UI_FACE_SPEAKING) || (s_smoothed_level > 0.02f);
@@ -240,14 +253,17 @@ static void update_mouth(uint32_t now) {
     for (int i = 0; i < MOUTH_BAR_COUNT; ++i) {
         if (!s_mouth_bars[i]) continue;
         lv_obj_clear_flag(s_mouth_bars[i], LV_OBJ_FLAG_HIDDEN);
+        if (s_applied_image_visible) {
+            lv_obj_move_foreground(s_mouth_bars[i]);
+        }
 
-        float dist = fabsf((float)i - center) / center; // 0 at center, 1 at edges
+        float dist = fabsf((float)i - center) / center;  // 0 at center, 1 at edges
         float envelope = 1.0f - 0.65f * (dist * dist);
         float ripple = 0.55f + 0.45f * sinf(s_wave_phase + (float)i * 0.95f);
 
         float amp = s_smoothed_level;
         if (amp < 0.08f && s_state == UI_FACE_SPEAKING) {
-            amp = 0.08f; // Keep subtle mouth line while actively speaking
+            amp = 0.08f;  // Keep subtle mouth line while actively speaking
         }
 
         int16_t h = MOUTH_MIN_HEIGHT + (int16_t)(amp * envelope * ripple * (float)(MOUTH_MAX_HEIGHT - MOUTH_MIN_HEIGHT));
@@ -270,8 +286,8 @@ void ui_face_create(lv_obj_t* parent) {
     lv_obj_set_scrollbar_mode(parent, LV_SCROLLBAR_MODE_OFF);
 
     uint32_t initial_color = get_eye_color(s_state);
-    s_eye_left  = create_pixel_box(parent, EYE_WIDTH, EYE_HEIGHT, -EYE_X_OFFSET, EYE_Y_OFFSET, initial_color);
-    s_eye_right = create_pixel_box(parent, EYE_WIDTH, EYE_HEIGHT,  EYE_X_OFFSET, EYE_Y_OFFSET, initial_color);
+    s_eye_left = create_pixel_box(parent, EYE_WIDTH, EYE_HEIGHT, -EYE_X_OFFSET, EYE_Y_OFFSET, initial_color);
+    s_eye_right = create_pixel_box(parent, EYE_WIDTH, EYE_HEIGHT, EYE_X_OFFSET, EYE_Y_OFFSET, initial_color);
 
     int16_t total_w = MOUTH_BAR_COUNT * MOUTH_BAR_WIDTH + (MOUTH_BAR_COUNT - 1) * MOUTH_BAR_GAP;
     int16_t start_x = -(total_w / 2) + (MOUTH_BAR_WIDTH / 2);
@@ -314,10 +330,11 @@ void ui_face_create(lv_obj_t* parent) {
 
     s_listen_border = lv_obj_create(s_image_overlay);
     lv_obj_remove_style_all(s_listen_border);
-    lv_obj_set_size(s_listen_border, SCREEN_WIDTH, SCREEN_HEIGHT);
+    lv_obj_set_size(s_listen_border, SCREEN_WIDTH - 4, SCREEN_HEIGHT - 4);
     lv_obj_set_style_bg_opa(s_listen_border, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_color(s_listen_border, lv_color_hex(COLOR_GREEN), 0);
     lv_obj_set_style_border_width(s_listen_border, 6, 0);
+    lv_obj_set_style_radius(s_listen_border, 56, 0);
     lv_obj_set_style_border_opa(s_listen_border, LV_OPA_COVER, 0);
     lv_obj_center(s_listen_border);
     lv_obj_add_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
@@ -330,9 +347,7 @@ void ui_face_create(lv_obj_t* parent) {
     s_next_blink_ms = millis() + next_blink_delay();
 }
 
-void ui_face_set_state(UiFaceState state) {
-    s_state = state;
-}
+void ui_face_set_state(UiFaceState state) { s_state = state; }
 
 void ui_face_set_mouth_level(float level) {
     if (level < 0.0f) level = 0.0f;
@@ -345,9 +360,7 @@ void ui_face_set_tool_icon(UiFaceToolIcon icon, uint32_t hold_ms) {
     s_tool_icon = icon;
 }
 
-void ui_face_set_notification_indicator(bool visible) {
-    s_notif_dot_visible = visible;
-}
+void ui_face_set_notification_indicator(bool visible) { s_notif_dot_visible = visible; }
 
 bool ui_face_show_image_rgb565(const uint16_t* pixels, uint16_t width, uint16_t height) {
     if (!pixels || width == 0 || height == 0 || width > SCREEN_WIDTH || height > SCREEN_HEIGHT) {
@@ -383,18 +396,18 @@ void ui_face_hide_image() {
     s_listen_border_visible = false;
 }
 
-bool ui_face_is_image_shown() {
-    return s_image_visible;
-}
+bool ui_face_is_image_shown() { return s_image_visible; }
 
-void ui_face_set_image_listening_border(bool visible) {
-    s_listen_border_visible = visible;
-}
+void ui_face_set_image_listening_border(bool visible) { s_listen_border_visible = visible; }
 
 void ui_face_update() {
     if (!s_created) {
         return;
     }
+
+    uint32_t now = millis();
+    bool tool_active = (s_tool_icon != UI_FACE_TOOL_NONE) && ((int32_t)(s_tool_icon_until_ms - now) > 0);
+    uint32_t active_color = tool_active ? COLOR_CYAN : get_eye_color(s_state);
 
     if (s_image_overlay && s_image_view) {
         if (s_image_dirty && s_image_visible) {
@@ -425,13 +438,20 @@ void ui_face_update() {
             }
         }
 
-        if (s_listen_border && s_listen_border_visible != s_applied_listen_border_visible) {
-            s_applied_listen_border_visible = s_listen_border_visible;
-            if (s_applied_listen_border_visible && s_applied_image_visible) {
-                lv_obj_clear_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
-                lv_obj_move_foreground(s_listen_border);
-            } else {
-                lv_obj_add_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
+        bool border_should_show = s_applied_image_visible && (s_state != UI_FACE_IDLE || tool_active);
+        if (s_listen_border) {
+            if (border_should_show && active_color != s_applied_border_color) {
+                s_applied_border_color = active_color;
+                lv_obj_set_style_border_color(s_listen_border, lv_color_hex(active_color), 0);
+            }
+            if (border_should_show != s_applied_listen_border_visible) {
+                s_applied_listen_border_visible = border_should_show;
+                if (s_applied_listen_border_visible) {
+                    lv_obj_clear_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_move_foreground(s_listen_border);
+                } else {
+                    lv_obj_add_flag(s_listen_border, LV_OBJ_FLAG_HIDDEN);
+                }
             }
         }
     }
@@ -445,14 +465,12 @@ void ui_face_update() {
         }
     }
 
-    if (s_state != s_last_applied_state) {
-        s_last_applied_state = s_state;
-        uint32_t eye_col = get_eye_color(s_state);
-        if (s_eye_left)  lv_obj_set_style_bg_color(s_eye_left, lv_color_hex(eye_col), 0);
-        if (s_eye_right) lv_obj_set_style_bg_color(s_eye_right, lv_color_hex(eye_col), 0);
+    if (active_color != s_last_applied_eye_color) {
+        s_last_applied_eye_color = active_color;
+        if (s_eye_left) lv_obj_set_style_bg_color(s_eye_left, lv_color_hex(active_color), 0);
+        if (s_eye_right) lv_obj_set_style_bg_color(s_eye_right, lv_color_hex(active_color), 0);
     }
 
-    uint32_t now = millis();
     update_blink(now);
     update_mouth(now);
 }

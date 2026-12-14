@@ -26,10 +26,22 @@ bool image_tools_is_configured();
 String generate_image(const String& prompt, const String& aspect_ratio = "");
 
 /**
- * @brief Edit an existing image (defaults to the last generated/shown image), save the new
- *        version to /images/, and display it on screen.
+ * @brief Edit an existing image (defaults to the last generated/shown image) and start
+ *        background conversion while Pix asks the user for the name to save it under.
  */
 String edit_image(const String& instruction, const String& image_id = "");
+
+/**
+ * @brief Save the pending generated/edited image under the given name (overwriting if it
+ *        already exists) and display it full-screen from its pre-converted RGB565 cache.
+ */
+String save_image(const String& name);
+
+/**
+ * @brief Discard any unnamed pending image and its temporary conversion/cache files.
+ *        Called when a Gemini Live session ends without saving.
+ */
+void image_tools_discard_pending();
 
 /**
  * @brief List all saved images in /images/.

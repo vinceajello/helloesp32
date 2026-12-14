@@ -13,7 +13,7 @@ class UIBootSequence {
 
     int _step_count = 0;
     const int _gap = 20;
-    static constexpr int _max_visible_steps = 18;
+    static constexpr int _max_visible_steps = 17;
 
     uint32_t green = 0x00FF88;
     uint32_t red = 0xFF0000;
