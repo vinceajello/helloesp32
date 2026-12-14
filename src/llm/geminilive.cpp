@@ -422,8 +422,8 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     }
                 }
                 String result;
-                if (strcmp(fn_name, "read_note") == 0 || strcmp(fn_name, "list_notes") == 0 ||
-                    strcmp(fn_name, "write_note") == 0 || strcmp(fn_name, "remove_note") == 0) {
+                if (strcmp(fn_name, "read_note") == 0 || strcmp(fn_name, "list_notes") == 0 || strcmp(fn_name, "write_note") == 0 ||
+                    strcmp(fn_name, "remove_note") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTES, 4000);
                     result = notes_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTES, 1200);
@@ -432,8 +432,8 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 8000);
                     result = email_tools_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 1200);
-                } else if (strcmp(fn_name, "list_events") == 0 || strcmp(fn_name, "create_event") == 0 ||
-                           strcmp(fn_name, "update_event") == 0 || strcmp(fn_name, "freebusy_query") == 0) {
+                } else if (strcmp(fn_name, "list_events") == 0 || strcmp(fn_name, "create_event") == 0 || strcmp(fn_name, "update_event") == 0 ||
+                           strcmp(fn_name, "freebusy_query") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 8000);
                     result = calendar_tools_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 1200);
@@ -442,8 +442,7 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     ui_face_set_tool_icon(UI_FACE_TOOL_REMINDERS, 4000);
                     result = reminders_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_REMINDERS, 1200);
-                } else if (strcmp(fn_name, "add_timer") == 0 || strcmp(fn_name, "remove_timer") == 0 ||
-                           strcmp(fn_name, "list_timers") == 0) {
+                } else if (strcmp(fn_name, "add_timer") == 0 || strcmp(fn_name, "remove_timer") == 0 || strcmp(fn_name, "list_timers") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_TIMERS, 4000);
                     result = timers_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_TIMERS, 1200);
@@ -452,9 +451,8 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 4000);
                     result = notifications_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 1200);
-                } else if (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 ||
-                           strcmp(fn_name, "list_images") == 0 || strcmp(fn_name, "show_image") == 0 ||
-                           strcmp(fn_name, "open_gallery") == 0 || strcmp(fn_name, "hide_image") == 0 ||
+                } else if (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 || strcmp(fn_name, "list_images") == 0 ||
+                           strcmp(fn_name, "show_image") == 0 || strcmp(fn_name, "open_gallery") == 0 || strcmp(fn_name, "hide_image") == 0 ||
                            strcmp(fn_name, "delete_image") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_IMAGE, 20000);
                     bool opens_image = (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 ||
@@ -594,7 +592,7 @@ static void ws_task_func(void* param) {
     }
 
     // Build low-latency setup payload:
-    // - thinkingBudget: 0 (no pre-speech thinking delay)
+    // - thinkingBudget: 256 (lightweight reasoning budget for reliable first-turn tool routing)
     // - automaticActivityDetection tuned for fast turn-taking (silenceDurationMs: 320)
     // - transcriptions disabled to eliminate extra server ASR overhead
     cJSON* setup_root = cJSON_CreateObject();
@@ -606,7 +604,7 @@ static void ws_task_func(void* param) {
     cJSON_AddItemToArray(mods, cJSON_CreateString("AUDIO"));
 
     cJSON* think_cfg = cJSON_AddObjectToObject(gen_cfg, "thinkingConfig");
-    cJSON_AddNumberToObject(think_cfg, "thinkingBudget", 0);
+    cJSON_AddNumberToObject(think_cfg, "thinkingBudget", 256);
 
     if (s_voice.length() > 0) {
         cJSON* speech_cfg = cJSON_AddObjectToObject(gen_cfg, "speechConfig");
@@ -717,8 +715,7 @@ static void ws_task_func(void* param) {
     if (setup_json) {
         size_t setup_len = strlen(setup_json);
         bool sent = ws_send_frame(client, 0x1, (const uint8_t*)setup_json, setup_len);
-        Serial.printf("[GeminiLive] Setup sent (%u bytes, %d function tools, ok=%d)\n",
-                      (unsigned)setup_len, tool_decl_count, sent ? 1 : 0);
+        Serial.printf("[GeminiLive] Setup sent (%u bytes, %d function tools, ok=%d)\n", (unsigned)setup_len, tool_decl_count, sent ? 1 : 0);
         cJSON_free(setup_json);
     }
 
@@ -781,8 +778,7 @@ static void ws_task_func(void* param) {
                     } else if (close_code == 1011) {
                         hint = " [Gemini Live backend internal error — not an ESP32/tool error]";
                     }
-                    Serial.printf("[GeminiLive] Server closed WebSocket (code=%u, reason=%s)%s\n",
-                                  close_code, close_reason, hint);
+                    Serial.printf("[GeminiLive] Server closed WebSocket (code=%u, reason=%s)%s\n", close_code, close_reason, hint);
                     if (close_code != 1000) {
                         s_state = LIVE_ERROR;
                     }
@@ -834,9 +830,8 @@ static void ws_task_func(void* param) {
         if (s_setup_complete) {
             uint32_t now_ms = millis();
             bool image_muted = ui_face_is_image_shown() && !s_image_mic_enabled;
-            bool mic_muted =
-                image_muted || s_ai_speaking || (s_ring_count > 0) ||
-                (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
+            bool mic_muted = image_muted || s_ai_speaking || (s_ring_count > 0) ||
+                             (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
 
             if (mic_muted != was_muted) {
                 was_muted = mic_muted;
@@ -1005,8 +1000,7 @@ void gemini_live_update() {
         ui_face_set_image_listening_border(false);
     } else {
         bool speaking = (s_state == LIVE_ACTIVE) &&
-            (s_ai_speaking || (s_ring_count > 0) ||
-             (s_last_spk_active_ms != 0 && (now - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS)));
+                        (s_ai_speaking || (s_ring_count > 0) || (s_last_spk_active_ms != 0 && (now - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS)));
         if (s_image_mic_enabled) {
             if (speaking) {
                 s_image_ai_replied = true;
