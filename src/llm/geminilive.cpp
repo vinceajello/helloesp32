@@ -15,6 +15,9 @@
 #include "tools/email/email.h"
 #include "tools/memory/memory_tools.h"
 #include "tools/notes/notes.h"
+#include "tools/notifications/notifications.h"
+#include "tools/reminders/reminders.h"
+#include "tools/timers/timers.h"
 #include "ui/face/ui_face.h"
 
 // ============================================================================
@@ -423,6 +426,21 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                     ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 8000);
                     result = calendar_tools_execute(fn_name, args_obj);
                     ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 1200);
+                } else if (strcmp(fn_name, "add_reminder") == 0 || strcmp(fn_name, "remove_reminder") == 0 ||
+                           strcmp(fn_name, "list_reminders") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_REMINDERS, 4000);
+                    result = reminders_execute(fn_name, args_obj);
+                    ui_face_set_tool_icon(UI_FACE_TOOL_REMINDERS, 1200);
+                } else if (strcmp(fn_name, "add_timer") == 0 || strcmp(fn_name, "remove_timer") == 0 ||
+                           strcmp(fn_name, "list_timers") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_TIMERS, 4000);
+                    result = timers_execute(fn_name, args_obj);
+                    ui_face_set_tool_icon(UI_FACE_TOOL_TIMERS, 1200);
+                } else if (strcmp(fn_name, "read_notification") == 0 || strcmp(fn_name, "remove_notification") == 0 ||
+                           strcmp(fn_name, "clear_notifications") == 0) {
+                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 4000);
+                    result = notifications_execute(fn_name, args_obj);
+                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 1200);
                 } else if (strcmp(fn_name, "read_memory") == 0 || strcmp(fn_name, "write_memory") == 0) {
                     ui_face_set_tool_icon(UI_FACE_TOOL_MEMORY, 4000);
                     result = memory_tools_execute(fn_name, args_obj);
@@ -567,10 +585,20 @@ static void ws_task_func(void* param) {
     full_instruction += "[Persistent Memory (/setup/memory.txt)]:\n";
     full_instruction += (mem_text.length() > 0) ? mem_text : "(empty)";
     full_instruction +=
-        "\n\nYou have persistent memory tools (read_memory, write_memory) and note-taking tools "
-        "(list_notes, read_note, write_note, remove_note) stored in /setup/notes/. "
-        "Use write_memory for key facts/preferences about the user, and use write_note/read_note/list_notes/remove_note "
-        "when the user asks to take, organize, check, or delete notes.";
+        "\n\nYou have persistent memory tools (read_memory, write_memory), note-taking tools "
+        "(list_notes, read_note, write_note, remove_note) stored in /setup/notes/, "
+        "reminder tools (add_reminder, remove_reminder, list_reminders), "
+        "timer tools (add_timer, remove_timer, list_timers), and "
+        "notification tools (read_notification, remove_notification, clear_notifications). "
+        "Use write_memory for key facts/preferences about the user, write_note/read_note/list_notes/remove_note "
+        "for notes, add_reminder/remove_reminder/list_reminders for scheduled reminders, "
+        "add_timer/remove_timer/list_timers for countdown timers, and "
+        "read_notification/remove_notification/clear_notifications to check or dismiss triggered notifications.";
+    if (notifications_count() > 0) {
+        full_instruction += "\n\n[Pending Notifications]:\n";
+        full_instruction += read_notification();
+        full_instruction += "\nMention these pending notifications to the user if appropriate.";
+    }
     if (email_tools_is_configured()) {
         full_instruction +=
             " You also have Gmail tools (read_latest_emails, read_email, mark_email_as_read) "
@@ -593,6 +621,11 @@ static void ws_task_func(void* param) {
 
     // Register list_notes, read_note, write_note, and remove_note tools
     notes_add_declarations(setup);
+
+    // Register reminders, timers, and notifications tools
+    reminders_add_declarations(setup);
+    timers_add_declarations(setup);
+    notifications_add_declarations(setup);
 
     // Register read_latest_emails, read_email, and mark_email_as_read (if configured)
     email_tools_add_declarations(setup);

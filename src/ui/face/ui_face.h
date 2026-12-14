@@ -16,7 +16,10 @@ enum UiFaceToolIcon {
     UI_FACE_TOOL_NOTES,
     UI_FACE_TOOL_EMAIL,
     UI_FACE_TOOL_MEMORY,
-    UI_FACE_TOOL_CALENDAR
+    UI_FACE_TOOL_CALENDAR,
+    UI_FACE_TOOL_REMINDERS,
+    UI_FACE_TOOL_TIMERS,
+    UI_FACE_TOOL_NOTIFICATIONS
 };
 
 /**
@@ -41,6 +44,12 @@ void ui_face_set_mouth_level(float level);
  *        Thread-safe (applied on the next ui_face_update() tick).
  */
 void ui_face_set_tool_icon(UiFaceToolIcon icon, uint32_t hold_ms = 2000);
+
+/**
+ * @brief Show or hide the small green notification indicator dot at the bottom of the screen.
+ *        Thread-safe (applied on the next ui_face_update() tick).
+ */
+void ui_face_set_notification_indicator(bool visible);
 
 /**
  * @brief Update blinking and sound-wave mouth animations. Call every frame in loop().

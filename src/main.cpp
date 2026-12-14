@@ -20,6 +20,9 @@
 #include "tools/email/email.h"                  // Gmail IMAP tools (read_latest_emails / read_email / mark_email_as_read)
 #include "tools/memory/memory_tools.h"          // Persistent memory tools (read_memory / write_memory)
 #include "tools/notes/notes.h"                  // Persistent notes tools (read_note / list_notes / write_note)
+#include "tools/notifications/notifications.h"  // Notifications watchdog & tools (read/remove/clear)
+#include "tools/reminders/reminders.h"          // Reminders tools (add/remove/list)
+#include "tools/timers/timers.h"                // Timers tools (add/remove/list)
 #include "ui/boot_sequence/ui_boot_sequence.h"  // Boot sequence UI
 #include "ui/face/ui_face.h"                    // Pixel eyes & sound-wave mouth UI
 
@@ -103,6 +106,21 @@ void setup() {
     // --- INITIALIZE NOTES (/setup/notes/) ---
     bool notes_ok = ssd_ok && notes_init();
     boot.step("Initializing Notes", notes_ok);
+    delay(300);
+
+    // --- INITIALIZE REMINDERS (/reminders/) ---
+    bool reminders_ok = ssd_ok && reminders_init();
+    boot.step("Initializing Reminders", reminders_ok);
+    delay(300);
+
+    // --- INITIALIZE TIMERS (/timers/) ---
+    bool timers_ok = ssd_ok && timers_init();
+    boot.step("Initializing Timers", timers_ok);
+    delay(300);
+
+    // --- INITIALIZE NOTIFICATIONS (/notifications/ + WATCHDOG) ---
+    bool notif_ok = ssd_ok && notifications_init();
+    boot.step("Initializing Notifications", notif_ok);
     delay(300);
 
     // --- LOAD SETUP VARIABLES ---
