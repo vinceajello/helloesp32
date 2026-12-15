@@ -5,8 +5,24 @@
 #include <freertos/semphr.h>
 
 #include "internals/ssd/ssd.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
 
 namespace {
+
+static const char* const kNotesTools[] = {"list_notes", "read_note", "write_note", "remove_note", nullptr};
+
+static const ToolSuiteEntry kNotesSuite = {
+    "notes",
+    kNotesTools,
+    nullptr,
+    notes_add_declarations,
+    notes_execute,
+    UI_FACE_TOOL_NOTES,
+    4000,
+    "You have note-taking tools (list_notes, read_note, write_note, remove_note) stored in /setup/notes/.",
+    nullptr
+};
 
 static SemaphoreHandle_t s_notes_mutex = nullptr;
 static bool s_notes_initialized = false;
@@ -28,26 +44,7 @@ static String sanitize_note_name(const String& raw_name) {
     if (s.endsWith(".txt") || s.endsWith(".TXT")) {
         s.remove(s.length() - 4);
     }
-
-    String out;
-    out.reserve(s.length());
-    for (size_t i = 0; i < s.length(); ++i) {
-        char c = s.charAt(i);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-            out += c;
-        } else if (c == ' ' || c == '.') {
-            if (out.length() > 0 && out.charAt(out.length() - 1) != '_') {
-                out += '_';
-            }
-        }
-    }
-    while (out.endsWith("_")) {
-        out.remove(out.length() - 1);
-    }
-    if (out.length() > 64) {
-        out.remove(64);
-    }
-    return out;
+    return tool_sanitize_id(s, 64, true);
 }
 
 static String build_note_path(const String& raw_name) {
@@ -56,31 +53,6 @@ static String build_note_path(const String& raw_name) {
         return "";
     }
     return String(NOTES_DIR_PATH) + "/" + clean + ".txt";
-}
-
-/**
- * @brief Find or create the functionDeclarations array inside setup_obj.tools.
- */
-static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
-    cJSON* tools_arr = cJSON_GetObjectItem(setup_obj, "tools");
-    if (!tools_arr || !cJSON_IsArray(tools_arr)) {
-        tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    }
-
-    int n = cJSON_GetArraySize(tools_arr);
-    for (int i = 0; i < n; ++i) {
-        cJSON* item = cJSON_GetArrayItem(tools_arr, i);
-        if (item && cJSON_IsObject(item)) {
-            cJSON* decls = cJSON_GetObjectItem(item, "functionDeclarations");
-            if (decls && cJSON_IsArray(decls)) {
-                return decls;
-            }
-        }
-    }
-
-    cJSON* tool_obj = cJSON_CreateObject();
-    cJSON_AddItemToArray(tools_arr, tool_obj);
-    return cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
 }
 
 }  // namespace
@@ -115,6 +87,7 @@ bool notes_init() {
 
     s_notes_initialized = true;
     if (s_notes_mutex) xSemaphoreGive(s_notes_mutex);
+    tool_registry_register(kNotesSuite);
     return true;
 }
 
@@ -266,7 +239,7 @@ bool remove_note(const String& name) {
 void notes_add_declarations(cJSON* setup_obj) {
     if (!setup_obj) return;
 
-    cJSON* decls = get_or_create_function_declarations(setup_obj);
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. list_notes
     {

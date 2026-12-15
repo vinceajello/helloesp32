@@ -18,12 +18,43 @@
 #include "extra/libs/sjpg/tjpgd.h"
 #include "internals/ssd/ssd.h"
 #include "libraries/graphics/graphics.h"
+#include "libraries/http/http_client.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
 #include "ui/face/ui_face.h"
 
 namespace {
 
+static const char* const kImageTools[] = {
+    "generate_image", "edit_image", "save_image", "list_images",
+    "show_image",     "open_gallery", "hide_image", "delete_image",
+    nullptr
+};
+
+static bool image_should_stop_session(const char* fn_name, const String& result) {
+    if (!fn_name || result.startsWith("Error")) return false;
+    bool stops = (strcmp(fn_name, "save_image") == 0 ||
+                  strcmp(fn_name, "show_image") == 0 ||
+                  strcmp(fn_name, "open_gallery") == 0);
+    return stops && ui_face_is_image_shown();
+}
+
+static const ToolSuiteEntry kImageSuite = {
+    "images",
+    kImageTools,
+    image_tools_is_configured,
+    image_tools_add_declarations,
+    image_tools_execute,
+    UI_FACE_TOOL_IMAGE,
+    20000,
+    "You also have image generation and editing tools (generate_image, edit_image, save_image, list_images, "
+    "show_image, open_gallery, hide_image, delete_image) saved in /images/. Use open_gallery when the user asks "
+    "to open the gallery. After generate_image or edit_image succeeds, always ask the user what name they want "
+    "to save the image under, and once they reply, call save_image with that name.",
+    image_should_stop_session
+};
+
 static const char* GEMINI_HOST = "generativelanguage.googleapis.com";
-static const uint16_t HTTPS_PORT = 443;
 static const char* CACHE_DIR_PATH = "/images/.cache";
 static const size_t RGB565_FRAME_BYTES = (size_t)SCREEN_WIDTH * SCREEN_HEIGHT * sizeof(uint16_t);
 
@@ -61,32 +92,7 @@ static String sanitize_id(const String& raw_id) {
     } else if (s.endsWith(".jpeg") || s.endsWith(".JPEG")) {
         s.remove(s.length() - 5);
     }
-    String out;
-    out.reserve(s.length());
-    for (size_t i = 0; i < s.length(); ++i) {
-        char c = s.charAt(i);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            out += c;
-        } else if (c == ' ' || c == '.') {
-            if (out.length() > 0 && out.charAt(out.length() - 1) != '_') {
-                out += '_';
-            }
-        }
-    }
-    while (out.endsWith("_")) out.remove(out.length() - 1);
-    if (out.length() > 48) out.remove(48);
-    return out;
-}
-
-static String get_json_str(cJSON* obj, const char* key) {
-    if (!obj || !cJSON_IsObject(obj)) return "";
-    cJSON* item = cJSON_GetObjectItem(obj, key);
-    if (item && cJSON_IsString(item) && item->valuestring) {
-        String s(item->valuestring);
-        s.trim();
-        return s;
-    }
-    return "";
+    return tool_sanitize_id(s, 48, true);
 }
 
 static String escape_json_string(const String& in) {
@@ -497,72 +503,6 @@ static bool decode_and_display_buffer(const uint8_t* raw, size_t raw_len, const 
 
 static const char* RESP_TMP_PATH = "/images/.resp.tmp";
 
-static bool https_read_line(WiFiClientSecure& client, String& line, uint32_t timeout_ms = 45000) {
-    line = "";
-    uint32_t start = millis();
-    while (millis() - start < timeout_ms) {
-        if (client.available() > 0) {
-            int c = client.read();
-            if (c < 0) continue;
-            if (c == '\n') {
-                if (line.endsWith("\r")) line.remove(line.length() - 1);
-                return true;
-            }
-            if (line.length() < 2048) line += (char)c;
-            start = millis();
-        } else {
-            if (!client.connected()) return (line.length() > 0);
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-    }
-    return (line.length() > 0);
-}
-
-static bool https_read_exact_to_file(WiFiClientSecure& client, size_t nbytes, File& out_f, size_t& total_written, uint32_t timeout_ms = 45000) {
-    size_t got = 0;
-    uint32_t start = millis();
-    uint8_t* tmp = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!tmp) return false;
-    while (got < nbytes && (millis() - start < timeout_ms)) {
-        int avail = client.available();
-        if (avail > 0) {
-            size_t want = nbytes - got;
-            if (want > 4096) want = 4096;
-            int r = client.read(tmp, want);
-            if (r > 0) {
-                if (out_f.write(tmp, (size_t)r) != (size_t)r) {
-                    heap_caps_free(tmp);
-                    return false;
-                }
-                got += (size_t)r;
-                total_written += (size_t)r;
-                start = millis();
-            }
-        } else {
-            if (!client.connected()) break;
-            vTaskDelay(pdMS_TO_TICKS(1));
-        }
-    }
-    heap_caps_free(tmp);
-    return (got == nbytes);
-}
-
-static bool write_all_client(WiFiClientSecure& client, const uint8_t* data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        size_t chunk = len - sent;
-        if (chunk > 2048) chunk = 2048;
-        size_t w = client.write(data + sent, chunk);
-        if (w == 0) {
-            if (!client.connected()) return false;
-            vTaskDelay(pdMS_TO_TICKS(2));
-            continue;
-        }
-        sent += w;
-    }
-    return true;
-}
-
 static bool stream_file_as_base64(WiFiClientSecure& client, const String& file_path) {
     File f = SD_MMC.open(file_path.c_str(), FILE_READ);
     if (!f || f.isDirectory()) {
@@ -581,13 +521,41 @@ static bool stream_file_as_base64(WiFiClientSecure& client, const String& file_p
             ok = false;
             break;
         }
-        if (!write_all_client(client, b64_buf, out_len)) {
+        if (!http_write_all(client, b64_buf, out_len)) {
             ok = false;
             break;
         }
     }
     f.close();
     return ok;
+}
+
+struct NanoBananaBodyCtx {
+    const String* prefix_json;
+    const String* upload_img_path;
+    size_t upload_b64_len;
+    const String* suffix_json;
+};
+
+static bool stream_nano_banana_body(WiFiClientSecure& client, void* user_ctx) {
+    const auto* ctx = static_cast<const NanoBananaBodyCtx*>(user_ctx);
+    if (!ctx) return false;
+    if (ctx->prefix_json && ctx->prefix_json->length() > 0) {
+        if (!http_write_all(client, reinterpret_cast<const uint8_t*>(ctx->prefix_json->c_str()), ctx->prefix_json->length())) {
+            return false;
+        }
+    }
+    if (ctx->upload_img_path && ctx->upload_img_path->length() > 0 && ctx->upload_b64_len > 0) {
+        if (!stream_file_as_base64(client, *ctx->upload_img_path)) {
+            return false;
+        }
+    }
+    if (ctx->suffix_json && ctx->suffix_json->length() > 0) {
+        if (!http_write_all(client, reinterpret_cast<const uint8_t*>(ctx->suffix_json->c_str()), ctx->suffix_json->length())) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool call_nano_banana_to_file(const String& prefix_json,
@@ -597,133 +565,18 @@ static bool call_nano_banana_to_file(const String& prefix_json,
                                      int& out_code,
                                      size_t& out_resp_bytes,
                                      String& out_err) {
-    out_code = -1;
-    out_resp_bytes = 0;
-    out_err = "";
-
-    if (WiFi.status() != WL_CONNECTED) {
-        out_err = "WiFi not connected.";
-        return false;
-    }
-
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setTimeout(60);
-
-    if (!client.connect(GEMINI_HOST, HTTPS_PORT, 15000)) {
-        char err_buf[128] = {0};
-        int err = client.lastError(err_buf, sizeof(err_buf));
-        out_err = String("TLS connect failed: ") + (err_buf[0] ? err_buf : String(err));
-        return false;
-    }
+    HttpRequestOptions opts;
+    opts.method = "POST";
+    opts.host = GEMINI_HOST;
+    opts.path = "/v1beta/models/" + s_image_model + ":generateContent?key=" + s_api_key;
+    opts.content_type = "application/json";
+    opts.connect_timeout_ms = 15000;
+    opts.read_timeout_ms = 60000;
+    opts.log_tag = "Images";
 
     size_t content_len = prefix_json.length() + upload_b64_len + suffix_json.length();
-    String path = "/v1beta/models/" + s_image_model + ":generateContent?key=" + s_api_key;
-
-    String hdr;
-    hdr.reserve(256 + path.length());
-    hdr += "POST " + path + " HTTP/1.1\r\n";
-    hdr += "Host: " + String(GEMINI_HOST) + "\r\n";
-    hdr += "Content-Type: application/json\r\n";
-    hdr += "Content-Length: " + String(content_len) + "\r\n";
-    hdr += "Connection: close\r\n\r\n";
-
-    bool sent_ok = write_all_client(client, (const uint8_t*)hdr.c_str(), hdr.length()) &&
-                   write_all_client(client, (const uint8_t*)prefix_json.c_str(), prefix_json.length());
-    if (sent_ok && upload_img_path.length() > 0 && upload_b64_len > 0) {
-        sent_ok = stream_file_as_base64(client, upload_img_path);
-    }
-    if (sent_ok && suffix_json.length() > 0) {
-        sent_ok = write_all_client(client, (const uint8_t*)suffix_json.c_str(), suffix_json.length());
-    }
-    if (!sent_ok) {
-        client.stop();
-        out_err = "Failed to send request to Gemini image API.";
-        return false;
-    }
-    client.flush();
-
-    String status_line;
-    if (!https_read_line(client, status_line, 60000)) {
-        client.stop();
-        out_err = "Timed out waiting for image generation response.";
-        return false;
-    }
-
-    int sp1 = status_line.indexOf(' ');
-    if (sp1 > 0) out_code = status_line.substring(sp1 + 1).toInt();
-
-    bool chunked = false;
-    int resp_content_len = -1;
-    String line;
-    while (https_read_line(client, line, 15000)) {
-        if (line.length() == 0) break;
-        String lower = line;
-        lower.toLowerCase();
-        if (lower.startsWith("transfer-encoding:") && lower.indexOf("chunked") >= 0) {
-            chunked = true;
-        } else if (lower.startsWith("content-length:")) {
-            resp_content_len = line.substring(15).toInt();
-        }
-    }
-
-    if (SD_MMC.exists(RESP_TMP_PATH)) SD_MMC.remove(RESP_TMP_PATH);
-    File out_f = SD_MMC.open(RESP_TMP_PATH, FILE_WRITE);
-    if (!out_f) {
-        client.stop();
-        out_err = "Failed to open temporary SD file for response.";
-        return false;
-    }
-
-    bool body_ok = true;
-    if (chunked) {
-        String size_line;
-        while (https_read_line(client, size_line, 30000)) {
-            int semi = size_line.indexOf(';');
-            if (semi >= 0) size_line = size_line.substring(0, semi);
-            size_line.trim();
-            if (size_line.length() == 0) continue;
-            long chunk_sz = strtol(size_line.c_str(), nullptr, 16);
-            if (chunk_sz <= 0) break;
-            if (!https_read_exact_to_file(client, (size_t)chunk_sz, out_f, out_resp_bytes, 30000)) {
-                body_ok = false;
-                out_err = "Disconnected or SD write failed while reading chunked response.";
-                break;
-            }
-            String crlf;
-            https_read_line(client, crlf, 5000);
-        }
-    } else if (resp_content_len > 0) {
-        if (!https_read_exact_to_file(client, (size_t)resp_content_len, out_f, out_resp_bytes, 45000)) {
-            body_ok = false;
-            out_err = "Incomplete HTTP response body.";
-        }
-    } else {
-        uint8_t tmp[1024];
-        uint32_t start = millis();
-        while ((client.connected() || client.available() > 0) && (millis() - start < 45000)) {
-            int avail = client.available();
-            if (avail > 0) {
-                int r = client.read(tmp, (avail > (int)sizeof(tmp)) ? sizeof(tmp) : avail);
-                if (r > 0) {
-                    if (out_f.write(tmp, (size_t)r) != (size_t)r) {
-                        body_ok = false;
-                        out_err = "SD write failed while saving response.";
-                        break;
-                    }
-                    out_resp_bytes += (size_t)r;
-                    start = millis();
-                }
-            } else {
-                vTaskDelay(pdMS_TO_TICKS(2));
-            }
-        }
-    }
-
-    out_f.flush();
-    out_f.close();
-    client.stop();
-    return body_ok && (out_code >= 200 && out_code < 300);
+    NanoBananaBodyCtx ctx{&prefix_json, &upload_img_path, upload_b64_len, &suffix_json};
+    return http_request_to_file(opts, content_len, stream_nano_banana_body, &ctx, RESP_TMP_PATH, out_code, out_resp_bytes, out_err);
 }
 
 static bool file_find_substr(File& f, const char* needle) {
@@ -991,34 +844,6 @@ static String start_background_conversion() {
     return "Image generated and is converting in the background. Ask the user what name they want to save it as, then call save_image with that name.";
 }
 
-static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
-    cJSON* tools_arr = cJSON_GetObjectItem(setup_obj, "tools");
-    if (!tools_arr || !cJSON_IsArray(tools_arr)) {
-        tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    }
-
-    cJSON* fn_decls = nullptr;
-    int count = cJSON_GetArraySize(tools_arr);
-    for (int i = 0; i < count; ++i) {
-        cJSON* item = cJSON_GetArrayItem(tools_arr, i);
-        if (item && cJSON_IsObject(item)) {
-            cJSON* existing = cJSON_GetObjectItem(item, "functionDeclarations");
-            if (existing && cJSON_IsArray(existing)) {
-                fn_decls = existing;
-                break;
-            }
-        }
-    }
-
-    if (!fn_decls) {
-        cJSON* tool_obj = cJSON_CreateObject();
-        fn_decls = cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
-        cJSON_AddItemToArray(tools_arr, tool_obj);
-    }
-
-    return fn_decls;
-}
-
 }  // namespace
 
 bool image_tools_init(const String& api_key, const String& image_model) {
@@ -1049,6 +874,7 @@ bool image_tools_init(const String& api_key, const String& image_model) {
                   IMAGES_DIR_PATH);
 
     if (s_img_tool_mutex) xSemaphoreGive(s_img_tool_mutex);
+    tool_registry_register(kImageSuite);
     return s_configured;
 }
 
@@ -1482,7 +1308,7 @@ bool delete_image(const String& image_id) {
 void image_tools_add_declarations(cJSON* setup_obj) {
     if (!setup_obj || !s_configured) return;
 
-    cJSON* decls = get_or_create_function_declarations(setup_obj);
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. generate_image
     {
@@ -1621,29 +1447,29 @@ String image_tools_execute(const char* name, cJSON* args) {
     if (!name) return "Error: missing tool name";
 
     if (strcmp(name, "save_image") == 0) {
-        return save_image(get_json_str(args, "name"));
+        return save_image(tool_get_json_string(args, "name"));
     }
     if (strcmp(name, "open_gallery") == 0) {
         return open_gallery();
     }
 
     if (strcmp(name, "generate_image") == 0) {
-        return generate_image(get_json_str(args, "prompt"), get_json_str(args, "aspect_ratio"));
+        return generate_image(tool_get_json_string(args, "prompt"), tool_get_json_string(args, "aspect_ratio"));
     }
     if (strcmp(name, "edit_image") == 0) {
-        return edit_image(get_json_str(args, "instruction"), get_json_str(args, "image_id"));
+        return edit_image(tool_get_json_string(args, "instruction"), tool_get_json_string(args, "image_id"));
     }
     if (strcmp(name, "list_images") == 0) {
         return list_images();
     }
     if (strcmp(name, "show_image") == 0) {
-        return show_image(get_json_str(args, "image_id"));
+        return show_image(tool_get_json_string(args, "image_id"));
     }
     if (strcmp(name, "hide_image") == 0) {
         return hide_image();
     }
     if (strcmp(name, "delete_image") == 0) {
-        String id = get_json_str(args, "image_id");
+        String id = tool_get_json_string(args, "image_id");
         if (id.length() == 0) return "Error: missing string argument 'image_id'";
         bool ok = delete_image(id);
         return ok ? ("Image '" + id + "' deleted.") : ("Error: image '" + id + "' not found.");

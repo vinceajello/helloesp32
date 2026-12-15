@@ -7,9 +7,25 @@
 #include <time.h>
 
 #include "internals/ssd/ssd.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
 #include "libraries/webtime/webtime.h"
 
 namespace {
+
+static const char* const kTimerTools[] = {"add_timer", "remove_timer", "list_timers", nullptr};
+
+static const ToolSuiteEntry kTimerSuite = {
+    "timers",
+    kTimerTools,
+    nullptr,
+    timers_add_declarations,
+    timers_execute,
+    UI_FACE_TOOL_TIMERS,
+    4000,
+    "You have timer tools (add_timer, remove_timer, list_timers) for countdown timers.",
+    nullptr
+};
 
 static SemaphoreHandle_t s_timers_mutex = nullptr;
 static bool s_timers_initialized = false;
@@ -27,18 +43,7 @@ static String sanitize_id(const String& raw_id) {
     if (s.endsWith(".json") || s.endsWith(".JSON")) {
         s.remove(s.length() - 5);
     }
-    String out;
-    out.reserve(s.length());
-    for (size_t i = 0; i < s.length(); ++i) {
-        char c = s.charAt(i);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            out += c;
-        }
-    }
-    if (out.length() > 48) {
-        out.remove(48);
-    }
-    return out;
+    return tool_sanitize_id(s, 48, false);
 }
 
 static bool normalize_datetime(const String& raw, String& out_formatted) {
@@ -87,45 +92,6 @@ static void scan_existing_max_id() {
     }
 }
 
-static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
-    cJSON* tools_arr = cJSON_GetObjectItem(setup_obj, "tools");
-    if (!tools_arr || !cJSON_IsArray(tools_arr)) {
-        tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    }
-
-    cJSON* fn_decls = nullptr;
-    int count = cJSON_GetArraySize(tools_arr);
-    for (int i = 0; i < count; ++i) {
-        cJSON* item = cJSON_GetArrayItem(tools_arr, i);
-        if (item && cJSON_IsObject(item)) {
-            cJSON* existing = cJSON_GetObjectItem(item, "functionDeclarations");
-            if (existing && cJSON_IsArray(existing)) {
-                fn_decls = existing;
-                break;
-            }
-        }
-    }
-
-    if (!fn_decls) {
-        cJSON* tool_obj = cJSON_CreateObject();
-        fn_decls = cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
-        cJSON_AddItemToArray(tools_arr, tool_obj);
-    }
-
-    return fn_decls;
-}
-
-static String get_json_str(cJSON* obj, const char* key) {
-    if (!obj || !cJSON_IsObject(obj)) return "";
-    cJSON* item = cJSON_GetObjectItem(obj, key);
-    if (item && cJSON_IsString(item) && item->valuestring) {
-        String s(item->valuestring);
-        s.trim();
-        return s;
-    }
-    return "";
-}
-
 }  // namespace
 
 bool timers_init() {
@@ -151,6 +117,7 @@ bool timers_init() {
     Serial.printf("[Timers] Initialized (%s, next_id=tmr_%lu)\n", TIMERS_DIR_PATH, (unsigned long)s_next_id);
 
     if (s_timers_mutex) xSemaphoreGive(s_timers_mutex);
+    tool_registry_register(kTimerSuite);
     return true;
 }
 
@@ -284,11 +251,11 @@ String list_timers() {
                 }
                 cJSON* doc = cJSON_Parse(content.c_str());
                 if (doc && cJSON_IsObject(doc)) {
-                    String id = get_json_str(doc, "timer_id");
+                    String id = tool_get_json_string(doc, "timer_id");
                     if (id.length() == 0) id = fname.substring(0, fname.length() - 5);
-                    String name = get_json_str(doc, "timer_name");
-                    if (name.length() == 0) name = get_json_str(doc, "time_name");
-                    String date = get_json_str(doc, "timer_date");
+                    String name = tool_get_json_string(doc, "timer_name");
+                    if (name.length() == 0) name = tool_get_json_string(doc, "time_name");
+                    String date = tool_get_json_string(doc, "timer_date");
                     ++count;
                     out += String(count) + ". ID: " + id + " | Name: " + name + " | Ends at: " + date + "\n";
                 }
@@ -311,7 +278,7 @@ String list_timers() {
 void timers_add_declarations(cJSON* setup_obj) {
     if (!setup_obj) return;
 
-    cJSON* decls = get_or_create_function_declarations(setup_obj);
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. add_timer
     {
@@ -378,18 +345,12 @@ String timers_execute(const char* name, cJSON* args) {
     if (!name) return "Error: missing tool name";
 
     if (strcmp(name, "add_timer") == 0) {
-        int dur = 0;
-        if (args && cJSON_IsObject(args)) {
-            cJSON* dur_obj = cJSON_GetObjectItem(args, "duration_seconds");
-            if (dur_obj && cJSON_IsNumber(dur_obj)) {
-                dur = dur_obj->valueint;
-            }
-        }
-        return add_timer(get_json_str(args, "timer_name"), dur, get_json_str(args, "timer_date"));
+        int dur = tool_get_json_int(args, "duration_seconds", 0);
+        return add_timer(tool_get_json_string(args, "timer_name"), dur, tool_get_json_string(args, "timer_date"));
     }
 
     if (strcmp(name, "remove_timer") == 0) {
-        String id = get_json_str(args, "timer_id");
+        String id = tool_get_json_string(args, "timer_id");
         if (id.length() == 0) return "Error: missing string argument 'timer_id'";
         bool ok = remove_timer(id);
         return ok ? ("Timer '" + id + "' removed.") : ("Error: timer '" + id + "' not found.");

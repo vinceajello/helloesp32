@@ -5,8 +5,24 @@
 #include <freertos/semphr.h>
 
 #include "internals/ssd/ssd.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
 
 namespace {
+
+static const char* const kMemoryTools[] = {"read_memory", "write_memory", nullptr};
+
+static const ToolSuiteEntry kMemorySuite = {
+    "memory",
+    kMemoryTools,
+    nullptr,
+    memory_tools_add_declarations,
+    memory_tools_execute,
+    UI_FACE_TOOL_MEMORY,
+    4000,
+    "You have persistent memory tools (read_memory, write_memory). Use write_memory for key facts/preferences about the user.",
+    nullptr
+};
 
 static SemaphoreHandle_t s_mem_mutex = nullptr;
 static bool s_mem_initialized = false;
@@ -51,6 +67,7 @@ bool memory_tools_init() {
 
     s_mem_initialized = true;
     if (s_mem_mutex) xSemaphoreGive(s_mem_mutex);
+    tool_registry_register(kMemorySuite);
     return true;
 }
 
@@ -123,11 +140,7 @@ bool write_memory(const String& content, bool append) {
 void memory_tools_add_declarations(cJSON* setup_obj) {
     if (!setup_obj) return;
 
-    cJSON* tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    cJSON* tool_obj = cJSON_CreateObject();
-    cJSON_AddItemToArray(tools_arr, tool_obj);
-
-    cJSON* decls = cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. read_memory
     {
@@ -186,11 +199,7 @@ String memory_tools_execute(const char* name, cJSON* args) {
         if (!content_obj || !cJSON_IsString(content_obj) || !content_obj->valuestring) {
             return "Error: missing string argument 'content'";
         }
-        bool append = false;
-        cJSON* append_obj = cJSON_GetObjectItem(args, "append");
-        if (append_obj && cJSON_IsBool(append_obj)) {
-            append = cJSON_IsTrue(append_obj);
-        }
+        bool append = tool_get_json_bool(args, "append", false);
 
         bool ok = write_memory(String(content_obj->valuestring), append);
         return ok ? "Memory updated successfully." : "Error: failed to write memory file.";

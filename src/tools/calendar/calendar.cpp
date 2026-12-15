@@ -1,21 +1,35 @@
 #include "calendar.h"
 
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <time.h>
 
-#include "../../libraries/webtime/webtime.h"
+#include "libraries/http/http_client.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
+#include "libraries/webtime/webtime.h"
 
 namespace {
+
+static const char* const kCalendarTools[] = {"list_events", "create_event", "update_event", "freebusy_query", nullptr};
+
+static const ToolSuiteEntry kCalendarSuite = {
+    "calendar",
+    kCalendarTools,
+    calendar_tools_is_configured,
+    calendar_tools_add_declarations,
+    calendar_tools_execute,
+    UI_FACE_TOOL_CALENDAR,
+    8000,
+    "You also have Google Calendar tools (list_events, create_event, update_event, freebusy_query) to check upcoming events, schedule or update events, and check availability.",
+    nullptr
+};
 
 static const char* OAUTH_HOST = "oauth2.googleapis.com";
 static const char* OAUTH_PATH = "/token";
 static const char* GCAL_HOST = "www.googleapis.com";
 static const char* GCAL_BASE_PATH = "/calendar/v3";
-static const uint16_t HTTPS_PORT = 443;
 
 static String s_client_id = "";
 static String s_client_secret = "";
@@ -34,24 +48,6 @@ static void ensure_mutex() {
     if (s_cal_mutex == nullptr) {
         s_cal_mutex = xSemaphoreCreateMutex();
     }
-}
-
-static String url_encode(const String& in) {
-    static const char* hex = "0123456789ABCDEF";
-    String out;
-    out.reserve(in.length() * 3);
-    for (size_t i = 0; i < in.length(); ++i) {
-        uint8_t c = (uint8_t)in.charAt(i);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~') {
-            out += (char)c;
-        } else {
-            out += '%';
-            out += hex[(c >> 4) & 0x0F];
-            out += hex[c & 0x0F];
-        }
-    }
-    return out;
 }
 
 static String resolve_calendar_id(const String& calendar_id) {
@@ -110,55 +106,6 @@ static void add_event_time_object(cJSON* parent, const char* key, const String& 
     }
 }
 
-static bool https_read_line(WiFiClientSecure& client, String& line, uint32_t timeout_ms = 12000) {
-    line = "";
-    uint32_t start = millis();
-    while (millis() - start < timeout_ms) {
-        if (client.available() > 0) {
-            int c = client.read();
-            if (c < 0) continue;
-            if (c == '\n') {
-                if (line.endsWith("\r")) {
-                    line.remove(line.length() - 1);
-                }
-                return true;
-            }
-            if (line.length() < 2048) {
-                line += (char)c;
-            }
-        } else {
-            if (!client.connected()) return (line.length() > 0);
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-    }
-    return (line.length() > 0);
-}
-
-static bool https_read_exact(WiFiClientSecure& client, size_t nbytes, String& out, uint32_t timeout_ms = 12000) {
-    size_t got = 0;
-    uint32_t start = millis();
-    while (got < nbytes && (millis() - start < timeout_ms)) {
-        int avail = client.available();
-        if (avail > 0) {
-            uint8_t buf[256];
-            size_t want = nbytes - got;
-            if (want > sizeof(buf)) want = sizeof(buf);
-            int r = client.read(buf, want);
-            if (r > 0) {
-                for (int i = 0; i < r; ++i) {
-                    out += (char)buf[i];
-                }
-                got += (size_t)r;
-                start = millis();
-            }
-        } else {
-            if (!client.connected()) break;
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-    }
-    return (got == nbytes);
-}
-
 static bool https_request(const char* method,
                           const char* host,
                           const String& path,
@@ -167,123 +114,22 @@ static bool https_request(const char* method,
                           const String& body,
                           int& out_code,
                           String& out_resp) {
-    out_code = -1;
-    out_resp = "";
-
-    if (WiFi.status() != WL_CONNECTED) {
-        out_resp = "WiFi not connected";
-        return false;
-    }
-
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setTimeout(12);
-
-    if (!client.connect(host, HTTPS_PORT, 10000)) {
-        char err_buf[128] = {0};
-        int err = client.lastError(err_buf, sizeof(err_buf));
-        size_t free_int = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-        Serial.printf("[Calendar] TLS connect to %s failed (err=%d: %s, free_internal=%u)\n",
-                      host, err, err_buf, (unsigned)free_int);
-        out_resp = String("TLS connect failed: ") + (err_buf[0] ? err_buf : String(err));
-        return false;
-    }
-
-    String req;
-    req.reserve(256 + path.length() + auth_bearer.length());
-    req += method;
-    req += " ";
-    req += path;
-    req += " HTTP/1.1\r\n";
-    req += "Host: ";
-    req += host;
-    req += "\r\n";
-    req += "User-Agent: ESP32-Pix/1.0\r\n";
-    req += "Connection: close\r\n";
-    if (auth_bearer.length() > 0) {
-        req += "Authorization: Bearer ";
-        req += auth_bearer;
-        req += "\r\n";
-    }
-    if (content_type.length() > 0) {
-        req += "Content-Type: ";
-        req += content_type;
-        req += "\r\n";
-    }
-    if (body.length() > 0 || strcmp(method, "POST") == 0 || strcmp(method, "PATCH") == 0) {
-        req += "Content-Length: ";
-        req += String(body.length());
-        req += "\r\n";
-    }
-    req += "\r\n";
-
-    client.print(req);
-    if (body.length() > 0) {
-        client.print(body);
-    }
-    client.flush();
-
-    String status_line;
-    if (!https_read_line(client, status_line, 12000)) {
-        client.stop();
-        out_resp = "Empty HTTP status response";
-        return false;
-    }
-
-    int sp1 = status_line.indexOf(' ');
-    if (sp1 > 0) {
-        out_code = status_line.substring(sp1 + 1).toInt();
-    }
-
-    bool chunked = false;
-    int content_length = -1;
-    String hdr;
-    while (https_read_line(client, hdr, 12000)) {
-        if (hdr.length() == 0) break;
-        String lower = hdr;
-        lower.toLowerCase();
-        if (lower.startsWith("transfer-encoding:") && lower.indexOf("chunked") >= 0) {
-            chunked = true;
-        } else if (lower.startsWith("content-length:")) {
-            content_length = hdr.substring(15).toInt();
-        }
-    }
-
-    if (chunked) {
-        String size_line;
-        while (https_read_line(client, size_line, 12000)) {
-            int semi = size_line.indexOf(';');
-            if (semi >= 0) size_line = size_line.substring(0, semi);
-            size_line.trim();
-            if (size_line.length() == 0) continue;
-            long chunk_sz = strtol(size_line.c_str(), nullptr, 16);
-            if (chunk_sz <= 0) break;
-            https_read_exact(client, (size_t)chunk_sz, out_resp, 12000);
-            String crlf;
-            https_read_line(client, crlf, 5000);
-        }
-    } else if (content_length > 0) {
-        https_read_exact(client, (size_t)content_length, out_resp, 12000);
-    } else if (content_length < 0) {
-        uint32_t start = millis();
-        while ((client.connected() || client.available() > 0) && (millis() - start < 12000)) {
-            while (client.available() > 0) {
-                int c = client.read();
-                if (c >= 0) out_resp += (char)c;
-                start = millis();
-            }
-            vTaskDelay(pdMS_TO_TICKS(2));
-        }
-    }
-
-    client.stop();
-    return (out_code >= 200 && out_code < 300);
+    HttpRequestOptions opts;
+    opts.method = method;
+    opts.host = host;
+    opts.path = path;
+    opts.auth_bearer = auth_bearer;
+    opts.content_type = content_type;
+    opts.connect_timeout_ms = 10000;
+    opts.read_timeout_ms = 12000;
+    opts.log_tag = "Calendar";
+    return http_request(opts, body, out_code, out_resp);
 }
 
 static bool refresh_access_token() {
-    String body = "client_id=" + url_encode(s_client_id) +
-                  "&client_secret=" + url_encode(s_client_secret) +
-                  "&refresh_token=" + url_encode(s_refresh_token) +
+    String body = "client_id=" + http_url_encode(s_client_id) +
+                  "&client_secret=" + http_url_encode(s_client_secret) +
+                  "&refresh_token=" + http_url_encode(s_refresh_token) +
                   "&grant_type=refresh_token";
 
     int code = -1;
@@ -409,45 +255,6 @@ static String format_event_summary_line(cJSON* item, const char* prefix = nullpt
     return out;
 }
 
-static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
-    cJSON* tools_arr = cJSON_GetObjectItem(setup_obj, "tools");
-    if (!tools_arr || !cJSON_IsArray(tools_arr)) {
-        tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    }
-
-    cJSON* fn_decls = nullptr;
-    int count = cJSON_GetArraySize(tools_arr);
-    for (int i = 0; i < count; ++i) {
-        cJSON* item = cJSON_GetArrayItem(tools_arr, i);
-        if (item && cJSON_IsObject(item)) {
-            cJSON* existing = cJSON_GetObjectItem(item, "functionDeclarations");
-            if (existing && cJSON_IsArray(existing)) {
-                fn_decls = existing;
-                break;
-            }
-        }
-    }
-
-    if (!fn_decls) {
-        cJSON* tool_obj = cJSON_CreateObject();
-        fn_decls = cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
-        cJSON_AddItemToArray(tools_arr, tool_obj);
-    }
-
-    return fn_decls;
-}
-
-static String get_json_string(cJSON* args, const char* key) {
-    if (!args || !cJSON_IsObject(args)) return "";
-    cJSON* item = cJSON_GetObjectItem(args, key);
-    if (item && cJSON_IsString(item) && item->valuestring) {
-        String s(item->valuestring);
-        s.trim();
-        return s;
-    }
-    return "";
-}
-
 }  // namespace
 
 bool calendar_tools_init(const String& client_id,
@@ -485,6 +292,7 @@ bool calendar_tools_init(const String& client_id,
     if (s_configured && WiFi.status() == WL_CONNECTED) {
         ensure_access_token();
     }
+    tool_registry_register(kCalendarSuite);
     return s_configured;
 }
 
@@ -511,20 +319,20 @@ String list_events(const String& time_min,
         t_min = get_now_rfc3339_utc();
     }
 
-    String url = String(GCAL_BASE_PATH) + "/calendars/" + url_encode(cal_id) +
+    String url = String(GCAL_BASE_PATH) + "/calendars/" + http_url_encode(cal_id) +
                  "/events?singleEvents=true&orderBy=startTime&maxResults=" + String(max_results);
     if (t_min.length() > 0) {
-        url += "&timeMin=" + url_encode(t_min);
+        url += "&timeMin=" + http_url_encode(t_min);
     }
     String t_max = time_max;
     t_max.trim();
     if (t_max.length() > 0) {
-        url += "&timeMax=" + url_encode(t_max);
+        url += "&timeMax=" + http_url_encode(t_max);
     }
     String q = query;
     q.trim();
     if (q.length() > 0) {
-        url += "&q=" + url_encode(q);
+        url += "&q=" + http_url_encode(q);
     }
 
     ensure_mutex();
@@ -599,7 +407,7 @@ String create_event(const String& summary,
     String body(body_str);
     cJSON_free(body_str);
 
-    String url = String(GCAL_BASE_PATH) + "/calendars/" + url_encode(cal_id) + "/events";
+    String url = String(GCAL_BASE_PATH) + "/calendars/" + http_url_encode(cal_id) + "/events";
 
     ensure_mutex();
     if (s_cal_mutex) xSemaphoreTake(s_cal_mutex, portMAX_DELAY);
@@ -679,7 +487,7 @@ String update_event(const String& event_id,
     String body(body_str);
     cJSON_free(body_str);
 
-    String url = String(GCAL_BASE_PATH) + "/calendars/" + url_encode(cal_id) + "/events/" + url_encode(event_id);
+    String url = String(GCAL_BASE_PATH) + "/calendars/" + http_url_encode(cal_id) + "/events/" + http_url_encode(event_id);
 
     ensure_mutex();
     if (s_cal_mutex) xSemaphoreTake(s_cal_mutex, portMAX_DELAY);
@@ -799,7 +607,7 @@ String freebusy_query(const String& time_min,
 void calendar_tools_add_declarations(cJSON* setup_obj) {
     if (!setup_obj || !s_configured) return;
 
-    cJSON* decls = get_or_create_function_declarations(setup_obj);
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. list_events
     {
@@ -972,46 +780,40 @@ String calendar_tools_execute(const char* name, cJSON* args) {
     if (!name) return "Error: missing tool name";
 
     if (strcmp(name, "list_events") == 0) {
-        int max_results = 10;
-        if (args && cJSON_IsObject(args)) {
-            cJSON* max_obj = cJSON_GetObjectItem(args, "max_results");
-            if (max_obj && cJSON_IsNumber(max_obj)) {
-                max_results = max_obj->valueint;
-            }
-        }
-        return list_events(get_json_string(args, "time_min"),
-                           get_json_string(args, "time_max"),
+        int max_results = tool_get_json_int(args, "max_results", 10);
+        return list_events(tool_get_json_string(args, "time_min"),
+                           tool_get_json_string(args, "time_max"),
                            max_results,
-                           get_json_string(args, "query"),
-                           get_json_string(args, "calendar_id"));
+                           tool_get_json_string(args, "query"),
+                           tool_get_json_string(args, "calendar_id"));
     }
 
     if (strcmp(name, "create_event") == 0) {
-        return create_event(get_json_string(args, "summary"),
-                            get_json_string(args, "start_time"),
-                            get_json_string(args, "end_time"),
-                            get_json_string(args, "description"),
-                            get_json_string(args, "location"),
-                            get_json_string(args, "timezone"),
-                            get_json_string(args, "calendar_id"));
+        return create_event(tool_get_json_string(args, "summary"),
+                            tool_get_json_string(args, "start_time"),
+                            tool_get_json_string(args, "end_time"),
+                            tool_get_json_string(args, "description"),
+                            tool_get_json_string(args, "location"),
+                            tool_get_json_string(args, "timezone"),
+                            tool_get_json_string(args, "calendar_id"));
     }
 
     if (strcmp(name, "update_event") == 0) {
-        return update_event(get_json_string(args, "event_id"),
-                            get_json_string(args, "summary"),
-                            get_json_string(args, "start_time"),
-                            get_json_string(args, "end_time"),
-                            get_json_string(args, "description"),
-                            get_json_string(args, "location"),
-                            get_json_string(args, "timezone"),
-                            get_json_string(args, "calendar_id"));
+        return update_event(tool_get_json_string(args, "event_id"),
+                            tool_get_json_string(args, "summary"),
+                            tool_get_json_string(args, "start_time"),
+                            tool_get_json_string(args, "end_time"),
+                            tool_get_json_string(args, "description"),
+                            tool_get_json_string(args, "location"),
+                            tool_get_json_string(args, "timezone"),
+                            tool_get_json_string(args, "calendar_id"));
     }
 
     if (strcmp(name, "freebusy_query") == 0) {
-        return freebusy_query(get_json_string(args, "time_min"),
-                              get_json_string(args, "time_max"),
-                              get_json_string(args, "timezone"),
-                              get_json_string(args, "calendar_id"));
+        return freebusy_query(tool_get_json_string(args, "time_min"),
+                              tool_get_json_string(args, "time_max"),
+                              tool_get_json_string(args, "timezone"),
+                              tool_get_json_string(args, "calendar_id"));
     }
 
     return String("Error: unknown tool ") + name;

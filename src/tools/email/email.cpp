@@ -6,7 +6,25 @@
 #include <freertos/semphr.h>
 #include <vector>
 
+#include "libraries/http/http_client.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
+
 namespace {
+
+static const char* const kEmailTools[] = {"read_latest_emails", "read_email", "mark_email_as_read", nullptr};
+
+static const ToolSuiteEntry kEmailSuite = {
+    "email",
+    kEmailTools,
+    email_tools_is_configured,
+    email_tools_add_declarations,
+    email_tools_execute,
+    UI_FACE_TOOL_EMAIL,
+    8000,
+    "You also have Gmail tools (read_latest_emails, read_email, mark_email_as_read) to check unread emails, read/summarize a specific email by UID, and mark emails as read.",
+    nullptr
+};
 
 static const char* IMAP_HOST = "imap.gmail.com";
 static const uint16_t IMAP_PORT = 993;
@@ -149,7 +167,7 @@ static bool imap_connect_and_login(WiFiClientSecure& client) {
         return false;
     }
 
-    client.setInsecure();
+    http_configure_tls(client);
     client.setTimeout(8);
     if (!client.connect(IMAP_HOST, IMAP_PORT, 8000)) {
         Serial.println("[Email] Failed to connect to imap.gmail.com:993");
@@ -264,28 +282,6 @@ static String clean_email_body(const String& raw) {
     return out;
 }
 
-static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
-    cJSON* tools_arr = cJSON_GetObjectItem(setup_obj, "tools");
-    if (!tools_arr || !cJSON_IsArray(tools_arr)) {
-        tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    }
-
-    int n = cJSON_GetArraySize(tools_arr);
-    for (int i = 0; i < n; ++i) {
-        cJSON* item = cJSON_GetArrayItem(tools_arr, i);
-        if (item && cJSON_IsObject(item)) {
-            cJSON* decls = cJSON_GetObjectItem(item, "functionDeclarations");
-            if (decls && cJSON_IsArray(decls)) {
-                return decls;
-            }
-        }
-    }
-
-    cJSON* tool_obj = cJSON_CreateObject();
-    cJSON_AddItemToArray(tools_arr, tool_obj);
-    return cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
-}
-
 }  // namespace
 
 bool email_tools_init(const String& email, const String& app_password) {
@@ -298,6 +294,7 @@ bool email_tools_init(const String& email, const String& app_password) {
     s_configured = (s_email.length() > 0 && s_app_password.length() > 0);
     Serial.printf("[Email] %s (%s)\n", s_configured ? "Configured" : "Not configured",
                   s_configured ? s_email.c_str() : "missing GMAIL_EMAIL or GMAIL_APP_PASSWORD");
+    tool_registry_register(kEmailSuite);
     return s_configured;
 }
 
@@ -520,7 +517,7 @@ bool mark_email_as_read(const String& uid) {
 void email_tools_add_declarations(cJSON* setup_obj) {
     if (!setup_obj || !s_configured) return;
 
-    cJSON* decls = get_or_create_function_declarations(setup_obj);
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. read_latest_emails
     {

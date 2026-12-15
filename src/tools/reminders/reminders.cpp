@@ -7,8 +7,24 @@
 #include <time.h>
 
 #include "internals/ssd/ssd.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
 
 namespace {
+
+static const char* const kReminderTools[] = {"add_reminder", "remove_reminder", "list_reminders", nullptr};
+
+static const ToolSuiteEntry kReminderSuite = {
+    "reminders",
+    kReminderTools,
+    nullptr,
+    reminders_add_declarations,
+    reminders_execute,
+    UI_FACE_TOOL_REMINDERS,
+    4000,
+    "You have reminder tools (add_reminder, remove_reminder, list_reminders) for scheduled reminders.",
+    nullptr
+};
 
 static SemaphoreHandle_t s_reminders_mutex = nullptr;
 static bool s_reminders_initialized = false;
@@ -26,18 +42,7 @@ static String sanitize_id(const String& raw_id) {
     if (s.endsWith(".json") || s.endsWith(".JSON")) {
         s.remove(s.length() - 5);
     }
-    String out;
-    out.reserve(s.length());
-    for (size_t i = 0; i < s.length(); ++i) {
-        char c = s.charAt(i);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            out += c;
-        }
-    }
-    if (out.length() > 48) {
-        out.remove(48);
-    }
-    return out;
+    return tool_sanitize_id(s, 48, false);
 }
 
 static bool normalize_datetime(const String& raw, String& out_formatted) {
@@ -86,45 +91,6 @@ static void scan_existing_max_id() {
     }
 }
 
-static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
-    cJSON* tools_arr = cJSON_GetObjectItem(setup_obj, "tools");
-    if (!tools_arr || !cJSON_IsArray(tools_arr)) {
-        tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    }
-
-    cJSON* fn_decls = nullptr;
-    int count = cJSON_GetArraySize(tools_arr);
-    for (int i = 0; i < count; ++i) {
-        cJSON* item = cJSON_GetArrayItem(tools_arr, i);
-        if (item && cJSON_IsObject(item)) {
-            cJSON* existing = cJSON_GetObjectItem(item, "functionDeclarations");
-            if (existing && cJSON_IsArray(existing)) {
-                fn_decls = existing;
-                break;
-            }
-        }
-    }
-
-    if (!fn_decls) {
-        cJSON* tool_obj = cJSON_CreateObject();
-        fn_decls = cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
-        cJSON_AddItemToArray(tools_arr, tool_obj);
-    }
-
-    return fn_decls;
-}
-
-static String get_json_str(cJSON* obj, const char* key) {
-    if (!obj || !cJSON_IsObject(obj)) return "";
-    cJSON* item = cJSON_GetObjectItem(obj, key);
-    if (item && cJSON_IsString(item) && item->valuestring) {
-        String s(item->valuestring);
-        s.trim();
-        return s;
-    }
-    return "";
-}
-
 }  // namespace
 
 bool reminders_init() {
@@ -150,6 +116,7 @@ bool reminders_init() {
     Serial.printf("[Reminders] Initialized (%s, next_id=rem_%lu)\n", REMINDERS_DIR_PATH, (unsigned long)s_next_id);
 
     if (s_reminders_mutex) xSemaphoreGive(s_reminders_mutex);
+    tool_registry_register(kReminderSuite);
     return true;
 }
 
@@ -270,11 +237,11 @@ String list_reminders() {
                 }
                 cJSON* doc = cJSON_Parse(content.c_str());
                 if (doc && cJSON_IsObject(doc)) {
-                    String id = get_json_str(doc, "reminder_id");
+                    String id = tool_get_json_string(doc, "reminder_id");
                     if (id.length() == 0) id = fname.substring(0, fname.length() - 5);
-                    String name = get_json_str(doc, "reminder_name");
-                    String text = get_json_str(doc, "reminder_text");
-                    String date = get_json_str(doc, "reminder_date");
+                    String name = tool_get_json_string(doc, "reminder_name");
+                    String text = tool_get_json_string(doc, "reminder_text");
+                    String date = tool_get_json_string(doc, "reminder_date");
                     ++count;
                     out += String(count) + ". ID: " + id + " | Name: " + name + " | Date: " + date;
                     if (text.length() > 0) {
@@ -301,7 +268,7 @@ String list_reminders() {
 void reminders_add_declarations(cJSON* setup_obj) {
     if (!setup_obj) return;
 
-    cJSON* decls = get_or_create_function_declarations(setup_obj);
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. add_reminder
     {
@@ -369,13 +336,13 @@ String reminders_execute(const char* name, cJSON* args) {
     if (!name) return "Error: missing tool name";
 
     if (strcmp(name, "add_reminder") == 0) {
-        return add_reminder(get_json_str(args, "reminder_name"),
-                            get_json_str(args, "reminder_text"),
-                            get_json_str(args, "reminder_date"));
+        return add_reminder(tool_get_json_string(args, "reminder_name"),
+                            tool_get_json_string(args, "reminder_text"),
+                            tool_get_json_string(args, "reminder_date"));
     }
 
     if (strcmp(name, "remove_reminder") == 0) {
-        String id = get_json_str(args, "reminder_id");
+        String id = tool_get_json_string(args, "reminder_id");
         if (id.length() == 0) return "Error: missing string argument 'reminder_id'";
         bool ok = remove_reminder(id);
         return ok ? ("Reminder '" + id + "' removed.") : ("Error: reminder '" + id + "' not found.");

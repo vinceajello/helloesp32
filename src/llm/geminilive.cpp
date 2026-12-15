@@ -5,20 +5,21 @@
 #include <cJSON.h>
 #include <driver/i2s_std.h>
 #include <esp_heap_caps.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <mbedtls/base64.h>
+
+#include <vector>
 
 #include "internals/audio/audio.h"
 #include "internals/buttons/buttons.h"
 #include "internals/mic/mic.h"
+#include "libraries/http/http_client.h"
+#include "libraries/tool_utils/tool_registry.h"
 #include "libraries/webtime/webtime.h"
-#include "tools/calendar/calendar.h"
-#include "tools/email/email.h"
 #include "tools/images/images.h"
 #include "tools/memory/memory_tools.h"
-#include "tools/notes/notes.h"
 #include "tools/notifications/notifications.h"
-#include "tools/reminders/reminders.h"
-#include "tools/timers/timers.h"
 #include "ui/face/ui_face.h"
 
 // ============================================================================
@@ -45,10 +46,11 @@ static const uint32_t ECHO_TAIL_COOLDOWN_MS = 220;  // Tight echo tail for faste
 // ============================================================================
 
 static const uint32_t MIC_SAMPLE_RATE = 16000;
-static const size_t MIC_CHUNK_SAMPLES = 256;      // 16ms per DMA read
-static const size_t MIC_SEND_SAMPLES = 512;       // 32ms per WebSocket frame (low-latency streaming)
-static const size_t WS_RX_BUF_SIZE = 256 * 1024;  // 256KB PSRAM buffer for incoming JSON/audio frames
-static const size_t WS_TX_BUF_SIZE = 24 * 1024;   // 24KB PSRAM buffer for setup, toolResponse & audio frames
+static const size_t MIC_CHUNK_SAMPLES = 256;          // 16ms per DMA read
+static const size_t MIC_SEND_SAMPLES = 512;           // 32ms per WebSocket frame (low-latency streaming)
+static const size_t WS_RX_BUF_SIZE = 256 * 1024;      // 256KB PSRAM buffer for incoming JSON/audio frames
+static const size_t WS_AUDIO_TX_BUF_SIZE = 4 * 1024;  // 4KB PSRAM buffer for 32ms PCM16 base64 audio frames
+static const size_t WS_MASK_BUF_SIZE = 96 * 1024;     // 96KB PSRAM frame-masking buffer (setup, toolResponse, audio)
 static const size_t PCM_DECODE_BUF_SIZE = 64 * 1024;
 
 static uint8_t* s_ws_rx_buf = nullptr;
@@ -72,11 +74,102 @@ static uint16_t s_robot_phase = 0;
 static int16_t s_hold_sample = 0;
 static bool s_hold_toggle = false;
 
-// Background Tasks
+// Background Tasks & Async Tool Worker
 static TaskHandle_t s_ws_task = nullptr;
 static TaskHandle_t s_speaker_task = nullptr;
+static TaskHandle_t s_tool_worker_task = nullptr;
 static volatile bool s_tasks_running = false;
 static bool s_boot_btn_prev = false;
+
+struct ToolCallRequest {
+    uint32_t session_id;
+    String call_id;
+    String fn_name;
+    String args_json;
+};
+
+struct ToolCallResult {
+    uint32_t session_id;
+    String call_id;
+    String fn_name;
+    String result;
+    bool stop_session;
+};
+
+static QueueHandle_t s_tool_req_q = nullptr;
+static QueueHandle_t s_tool_resp_q = nullptr;
+static SemaphoreHandle_t s_cancel_mux = nullptr;
+static std::vector<String> s_cancelled_ids;
+static volatile uint32_t s_session_id = 0;
+static volatile int s_pending_tool_calls = 0;
+
+static void clear_cancelled_ids() {
+    if (s_cancel_mux) xSemaphoreTake(s_cancel_mux, portMAX_DELAY);
+    s_cancelled_ids.clear();
+    if (s_cancel_mux) xSemaphoreGive(s_cancel_mux);
+}
+
+static void add_cancelled_id(const String& id) {
+    if (id.length() == 0) return;
+    if (s_cancel_mux) xSemaphoreTake(s_cancel_mux, portMAX_DELAY);
+    if (s_cancelled_ids.size() < 32) {
+        s_cancelled_ids.push_back(id);
+    }
+    if (s_cancel_mux) xSemaphoreGive(s_cancel_mux);
+}
+
+static bool is_call_cancelled(const String& id) {
+    if (id.length() == 0) return false;
+    bool found = false;
+    if (s_cancel_mux) xSemaphoreTake(s_cancel_mux, portMAX_DELAY);
+    for (const auto& cid : s_cancelled_ids) {
+        if (cid == id) {
+            found = true;
+            break;
+        }
+    }
+    if (s_cancel_mux) xSemaphoreGive(s_cancel_mux);
+    return found;
+}
+
+static void tool_worker_task_func(void* /*param*/) {
+    ToolCallRequest* req = nullptr;
+    while (true) {
+        if (xQueueReceive(s_tool_req_q, &req, portMAX_DELAY) != pdTRUE || req == nullptr) {
+            continue;
+        }
+
+        if (req->session_id != s_session_id) {
+            delete req;
+            continue;
+        }
+
+        auto* res = new ToolCallResult();
+        res->session_id = req->session_id;
+        res->call_id = req->call_id;
+        res->fn_name = req->fn_name;
+        res->stop_session = false;
+
+        if (is_call_cancelled(req->call_id)) {
+            Serial.printf("[GeminiLive] Skipping cancelled tool call: %s (id=%s)\n", req->fn_name.c_str(), req->call_id.c_str());
+            res->result = "Cancelled";
+        } else {
+            cJSON* args_obj = (req->args_json.length() > 0) ? cJSON_Parse(req->args_json.c_str()) : nullptr;
+            bool stop_session = false;
+            res->result = tool_registry_execute(req->fn_name.c_str(), args_obj, &stop_session);
+            res->stop_session = stop_session;
+            if (args_obj) cJSON_Delete(args_obj);
+            Serial.printf("[GeminiLive] ToolResult (%s): %s\n", req->fn_name.c_str(), res->result.c_str());
+        }
+
+        delete req;
+
+        if (xQueueSend(s_tool_resp_q, &res, pdMS_TO_TICKS(5000)) != pdTRUE) {
+            Serial.println("[GeminiLive] Error: tool response queue full, dropping result.");
+            delete res;
+        }
+    }
+}
 
 // ============================================================================
 // Speaker Ring Buffer & Fast Robotic Audio Degradation (24kHz -> 16kHz -> 8kHz S&H)
@@ -274,7 +367,12 @@ static bool ws_read_exact(WiFiClientSecure& client, uint8_t* dst, size_t len, ui
 }
 
 static bool ws_send_frame(WiFiClientSecure& client, uint8_t opcode, const uint8_t* payload, size_t len) {
-    if (!client.connected() || s_ws_mask_buf == nullptr || len + 16 > WS_TX_BUF_SIZE) {
+    if (!client.connected() || s_ws_mask_buf == nullptr) {
+        return false;
+    }
+    if (len + 16 > WS_MASK_BUF_SIZE) {
+        Serial.printf("[GeminiLive] Error: ws_send_frame overflow (len=%u, max=%u)\n",
+                      (unsigned)len, (unsigned)(WS_MASK_BUF_SIZE - 16));
         return false;
     }
 
@@ -291,7 +389,12 @@ static bool ws_send_frame(WiFiClientSecure& client, uint8_t opcode, const uint8_
         header[3] = (uint8_t)(len & 0xFF);
         hdr_len = 4;
     } else {
-        return false;
+        header[1] = 0x80 | 127;
+        uint64_t len64 = (uint64_t)len;
+        for (int i = 0; i < 8; ++i) {
+            header[2 + i] = (uint8_t)((len64 >> (56 - i * 8)) & 0xFF);
+        }
+        hdr_len = 10;
     }
 
     uint32_t r = esp_random();
@@ -325,7 +428,7 @@ static bool ws_connect(WiFiClientSecure& client, const char* host, uint16_t port
     }
 
     uint32_t t0 = millis();
-    client.setInsecure();
+    http_configure_tls(client);
     client.setNoDelay(true);
     client.setTimeout(5);
 
@@ -377,6 +480,28 @@ static bool ws_connect(WiFiClientSecure& client, const char* host, uint16_t port
 // Gemini Live JSON Protocol Handlers
 // ============================================================================
 
+static void send_single_tool_response(WiFiClientSecure& client, const char* call_id, const char* fn_name, const char* result_str) {
+    cJSON* resp_root = cJSON_CreateObject();
+    cJSON* tool_resp = cJSON_AddObjectToObject(resp_root, "toolResponse");
+    cJSON* fn_resps = cJSON_AddArrayToObject(tool_resp, "functionResponses");
+
+    cJSON* resp_item = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp_item, "id", call_id ? call_id : "");
+    cJSON_AddStringToObject(resp_item, "name", fn_name ? fn_name : "");
+    cJSON* resp_payload = cJSON_AddObjectToObject(resp_item, "response");
+    cJSON_AddStringToObject(resp_payload, "result", result_str ? result_str : "");
+    cJSON_AddItemToArray(fn_resps, resp_item);
+
+    char* resp_json = cJSON_PrintUnformatted(resp_root);
+    cJSON_Delete(resp_root);
+    if (resp_json) {
+        if (!s_stop_requested) {
+            ws_send_frame(client, 0x1, (const uint8_t*)resp_json, strlen(resp_json));
+        }
+        cJSON_free(resp_json);
+    }
+}
+
 static void handle_gemini_message(WiFiClientSecure& client, const char* json_str, size_t len) {
     cJSON* root = cJSON_ParseWithLength(json_str, len);
     if (!root) {
@@ -390,15 +515,11 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
         audio_beep(1800, 25);
     }
 
-    // Handle Tool Calls from Gemini (read_memory / write_memory)
+    // Handle Tool Calls from Gemini asynchronously via FreeRTOS worker queue
     cJSON* tool_call = cJSON_GetObjectItem(root, "toolCall");
     if (tool_call && cJSON_IsObject(tool_call)) {
         cJSON* fn_calls = cJSON_GetObjectItem(tool_call, "functionCalls");
         if (fn_calls && cJSON_IsArray(fn_calls)) {
-            cJSON* resp_root = cJSON_CreateObject();
-            cJSON* tool_resp = cJSON_AddObjectToObject(resp_root, "toolResponse");
-            cJSON* fn_resps = cJSON_AddArrayToObject(tool_resp, "functionResponses");
-
             int count = cJSON_GetArraySize(fn_calls);
             for (int i = 0; i < count; ++i) {
                 cJSON* fc = cJSON_GetArrayItem(fn_calls, i);
@@ -410,84 +531,31 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
                 const char* call_id = (id_obj && cJSON_IsString(id_obj)) ? id_obj->valuestring : "";
                 const char* fn_name = (name_obj && cJSON_IsString(name_obj)) ? name_obj->valuestring : "";
 
-                Serial.printf("[GeminiLive] ToolCall: %s (id=%s)\n", fn_name, call_id);
+                String args_serialized = "{}";
                 if (args_obj) {
                     char* args_str = cJSON_PrintUnformatted(args_obj);
                     if (args_str) {
-                        Serial.printf("[GeminiLive] ToolArgs (%s): %s\n", fn_name, args_str);
+                        args_serialized = String(args_str);
                         cJSON_free(args_str);
                     }
                 }
-                String result;
-                if (strcmp(fn_name, "read_note") == 0 || strcmp(fn_name, "list_notes") == 0 || strcmp(fn_name, "write_note") == 0 ||
-                    strcmp(fn_name, "remove_note") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTES, 4000);
-                    result = notes_execute(fn_name, args_obj);
-                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTES, 1200);
-                } else if (strcmp(fn_name, "read_latest_emails") == 0 || strcmp(fn_name, "read_email") == 0 ||
-                           strcmp(fn_name, "mark_email_as_read") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 8000);
-                    result = email_tools_execute(fn_name, args_obj);
-                    ui_face_set_tool_icon(UI_FACE_TOOL_EMAIL, 1200);
-                } else if (strcmp(fn_name, "list_events") == 0 || strcmp(fn_name, "create_event") == 0 || strcmp(fn_name, "update_event") == 0 ||
-                           strcmp(fn_name, "freebusy_query") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 8000);
-                    result = calendar_tools_execute(fn_name, args_obj);
-                    ui_face_set_tool_icon(UI_FACE_TOOL_CALENDAR, 1200);
-                } else if (strcmp(fn_name, "add_reminder") == 0 || strcmp(fn_name, "remove_reminder") == 0 ||
-                           strcmp(fn_name, "list_reminders") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_REMINDERS, 4000);
-                    result = reminders_execute(fn_name, args_obj);
-                    ui_face_set_tool_icon(UI_FACE_TOOL_REMINDERS, 1200);
-                } else if (strcmp(fn_name, "add_timer") == 0 || strcmp(fn_name, "remove_timer") == 0 || strcmp(fn_name, "list_timers") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_TIMERS, 4000);
-                    result = timers_execute(fn_name, args_obj);
-                    ui_face_set_tool_icon(UI_FACE_TOOL_TIMERS, 1200);
-                } else if (strcmp(fn_name, "read_notification") == 0 || strcmp(fn_name, "remove_notification") == 0 ||
-                           strcmp(fn_name, "clear_notifications") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 4000);
-                    result = notifications_execute(fn_name, args_obj);
-                    ui_face_set_tool_icon(UI_FACE_TOOL_NOTIFICATIONS, 1200);
-                } else if (strcmp(fn_name, "generate_image") == 0 || strcmp(fn_name, "edit_image") == 0 || strcmp(fn_name, "save_image") == 0 ||
-                           strcmp(fn_name, "list_images") == 0 || strcmp(fn_name, "show_image") == 0 || strcmp(fn_name, "open_gallery") == 0 ||
-                           strcmp(fn_name, "hide_image") == 0 || strcmp(fn_name, "delete_image") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_IMAGE, 20000);
-                    bool stops_session = (strcmp(fn_name, "save_image") == 0 || strcmp(fn_name, "show_image") == 0 ||
-                                          strcmp(fn_name, "open_gallery") == 0);
-                    result = image_tools_execute(fn_name, args_obj);
-                    if (stops_session && ui_face_is_image_shown() && !result.startsWith("Error")) {
-                        // Stop Pix listening cleanly when an image/gallery is displayed
-                        ring_clear();
-                        s_ai_speaking = false;
-                        s_stop_requested = true;
-                        Serial.println("[GeminiLive] Image displayed — stopping session.");
-                    }
-                    ui_face_set_tool_icon(UI_FACE_TOOL_IMAGE, 1200);
-                } else if (strcmp(fn_name, "read_memory") == 0 || strcmp(fn_name, "write_memory") == 0) {
-                    ui_face_set_tool_icon(UI_FACE_TOOL_MEMORY, 4000);
-                    result = memory_tools_execute(fn_name, args_obj);
-                    ui_face_set_tool_icon(UI_FACE_TOOL_MEMORY, 1200);
+
+                Serial.printf("[GeminiLive] ToolCall: %s (id=%s)\n", fn_name, call_id);
+                Serial.printf("[GeminiLive] ToolArgs (%s): %s\n", fn_name, args_serialized.c_str());
+
+                auto* req = new ToolCallRequest();
+                req->session_id = s_session_id;
+                req->call_id = String(call_id);
+                req->fn_name = String(fn_name);
+                req->args_json = args_serialized;
+
+                if (s_tool_req_q && xQueueSend(s_tool_req_q, &req, 0) == pdTRUE) {
+                    s_pending_tool_calls = s_pending_tool_calls + 1;
                 } else {
-                    result = memory_tools_execute(fn_name, args_obj);
+                    delete req;
+                    Serial.printf("[GeminiLive] Error: tool queue full for %s\n", fn_name);
+                    send_single_tool_response(client, call_id, fn_name, "Error: tool worker queue is full.");
                 }
-
-                Serial.printf("[GeminiLive] ToolResult (%s): %s\n", fn_name, result.c_str());
-
-                cJSON* resp_item = cJSON_CreateObject();
-                cJSON_AddStringToObject(resp_item, "id", call_id);
-                cJSON_AddStringToObject(resp_item, "name", fn_name);
-                cJSON* resp_payload = cJSON_AddObjectToObject(resp_item, "response");
-                cJSON_AddStringToObject(resp_payload, "result", result.c_str());
-                cJSON_AddItemToArray(fn_resps, resp_item);
-            }
-
-            char* resp_json = cJSON_PrintUnformatted(resp_root);
-            cJSON_Delete(resp_root);
-            if (resp_json) {
-                if (!s_stop_requested) {
-                    ws_send_frame(client, 0x1, (const uint8_t*)resp_json, strlen(resp_json));
-                }
-                cJSON_free(resp_json);
             }
         }
     }
@@ -503,6 +571,16 @@ static void handle_gemini_message(WiFiClientSecure& client, const char* json_str
     }
     cJSON* cancel_obj = cJSON_GetObjectItem(root, "toolCallCancellation");
     if (cancel_obj) {
+        cJSON* ids = cJSON_GetObjectItem(cancel_obj, "ids");
+        if (ids && cJSON_IsArray(ids)) {
+            int n = cJSON_GetArraySize(ids);
+            for (int i = 0; i < n; ++i) {
+                cJSON* id_item = cJSON_GetArrayItem(ids, i);
+                if (id_item && cJSON_IsString(id_item) && id_item->valuestring) {
+                    add_cancelled_id(String(id_item->valuestring));
+                }
+            }
+        }
         char* c_str = cJSON_PrintUnformatted(cancel_obj);
         if (c_str) {
             Serial.printf("[GeminiLive] Server toolCallCancellation: %s\n", c_str);
@@ -628,37 +706,12 @@ static void ws_task_func(void* param) {
     }
     full_instruction += "[Persistent Memory (/setup/memory.txt)]:\n";
     full_instruction += (mem_text.length() > 0) ? mem_text : "(empty)";
-    full_instruction +=
-        "\n\nYou have persistent memory tools (read_memory, write_memory), note-taking tools "
-        "(list_notes, read_note, write_note, remove_note) stored in /setup/notes/, "
-        "reminder tools (add_reminder, remove_reminder, list_reminders), "
-        "timer tools (add_timer, remove_timer, list_timers), and "
-        "notification tools (read_notification, remove_notification, clear_notifications). "
-        "Use write_memory for key facts/preferences about the user, write_note/read_note/list_notes/remove_note "
-        "for notes, add_reminder/remove_reminder/list_reminders for scheduled reminders, "
-        "add_timer/remove_timer/list_timers for countdown timers, and "
-        "read_notification/remove_notification/clear_notifications to check or dismiss triggered notifications.";
+    full_instruction += "\n";
+    tool_registry_append_prompts(full_instruction);
     if (notifications_count() > 0) {
         full_instruction += "\n\n[Pending Notifications]:\n";
         full_instruction += read_notification();
         full_instruction += "\nMention these pending notifications to the user if appropriate.";
-    }
-    if (email_tools_is_configured()) {
-        full_instruction +=
-            " You also have Gmail tools (read_latest_emails, read_email, mark_email_as_read) "
-            "to check unread emails, read/summarize a specific email by UID, and mark emails as read.";
-    }
-    if (calendar_tools_is_configured()) {
-        full_instruction +=
-            " You also have Google Calendar tools (list_events, create_event, update_event, freebusy_query) "
-            "to check upcoming events, schedule or update events, and check availability.";
-    }
-    if (image_tools_is_configured()) {
-        full_instruction +=
-            " You also have image generation and editing tools (generate_image, edit_image, save_image, list_images, "
-            "show_image, open_gallery, hide_image, delete_image) saved in /images/. Use open_gallery when the user asks "
-            "to open the gallery. After generate_image or edit_image succeeds, always ask the user what name they want "
-            "to save the image under, and once they reply, call save_image with that name.";
     }
 
     cJSON* sys_inst = cJSON_AddObjectToObject(setup, "systemInstruction");
@@ -667,25 +720,8 @@ static void ws_task_func(void* param) {
     cJSON_AddStringToObject(p, "text", full_instruction.c_str());
     cJSON_AddItemToArray(parts, p);
 
-    // Register read_memory and write_memory tools
-    memory_tools_add_declarations(setup);
-
-    // Register list_notes, read_note, write_note, and remove_note tools
-    notes_add_declarations(setup);
-
-    // Register reminders, timers, and notifications tools
-    reminders_add_declarations(setup);
-    timers_add_declarations(setup);
-    notifications_add_declarations(setup);
-
-    // Register read_latest_emails, read_email, and mark_email_as_read (if configured)
-    email_tools_add_declarations(setup);
-
-    // Register list_events, create_event, update_event, and freebusy_query (if configured)
-    calendar_tools_add_declarations(setup);
-
-    // Register Nano Banana image generation & editing tools (if configured)
-    image_tools_add_declarations(setup);
+    // Register all configured tool suites from unified ToolRegistry
+    tool_registry_add_all_declarations(setup);
 
     // Enable server-side Google Search grounding
     cJSON* tools_arr = cJSON_GetObjectItem(setup, "tools");
@@ -822,11 +858,33 @@ static void ws_task_func(void* param) {
             }
         }
 
-        // 2. Capture & stream 16kHz PCM16 in 32ms packets
-        if (s_setup_complete) {
+        // 2. Drain completed async tool responses
+        ToolCallResult* tool_res = nullptr;
+        while (s_tool_resp_q && xQueueReceive(s_tool_resp_q, &tool_res, 0) == pdTRUE) {
+            if (!tool_res) continue;
+            if (tool_res->session_id != s_session_id) {
+                delete tool_res;
+                continue;
+            }
+            if (s_pending_tool_calls > 0) {
+                s_pending_tool_calls = s_pending_tool_calls - 1;
+            }
+            if (tool_res->stop_session) {
+                ring_clear();
+                s_ai_speaking = false;
+                s_stop_requested = true;
+                Serial.println("[GeminiLive] Image displayed — stopping session.");
+            } else if (!is_call_cancelled(tool_res->call_id) && !s_stop_requested) {
+                send_single_tool_response(client, tool_res->call_id.c_str(), tool_res->fn_name.c_str(), tool_res->result.c_str());
+            }
+            delete tool_res;
+        }
+
+        // 3. Capture & stream 16kHz PCM16 in 32ms packets (muted while AI speaks or tool calls are in flight)
+        if (s_setup_complete && !s_stop_requested) {
             uint32_t now_ms = millis();
-            bool mic_muted =
-                s_ai_speaking || (s_ring_count > 0) || (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
+            bool mic_muted = (s_pending_tool_calls > 0) || s_ai_speaking || (s_ring_count > 0) ||
+                             (s_last_spk_active_ms != 0 && (now_ms - s_last_spk_active_ms < ECHO_TAIL_COOLDOWN_MS));
 
             if (mic_muted != was_muted) {
                 was_muted = mic_muted;
@@ -856,7 +914,7 @@ static void ws_task_func(void* param) {
 
                     memcpy(s_ws_tx_buf, prefix, prefix_len);
                     size_t b64_len = 0;
-                    int rc = mbedtls_base64_encode((unsigned char*)(s_ws_tx_buf + prefix_len), WS_TX_BUF_SIZE - prefix_len - suffix_len - 1, &b64_len,
+                    int rc = mbedtls_base64_encode((unsigned char*)(s_ws_tx_buf + prefix_len), WS_AUDIO_TX_BUF_SIZE - prefix_len - suffix_len - 1, &b64_len,
                                                    (const unsigned char*)s_mic_accum_buf, mic_accum_samples * sizeof(int16_t));
                     if (rc == 0) {
                         memcpy(s_ws_tx_buf + prefix_len + b64_len, suffix, suffix_len);
@@ -903,18 +961,26 @@ bool gemini_live_init(const String& api_key, const String& model, const String& 
     s_system_instruction = system_instruction;
 
     if (!s_ws_rx_buf) s_ws_rx_buf = (uint8_t*)ps_malloc(WS_RX_BUF_SIZE);
-    if (!s_ws_tx_buf) s_ws_tx_buf = (char*)ps_malloc(WS_TX_BUF_SIZE);
-    if (!s_ws_mask_buf) s_ws_mask_buf = (uint8_t*)ps_malloc(WS_TX_BUF_SIZE);
+    if (!s_ws_tx_buf) s_ws_tx_buf = (char*)ps_malloc(WS_AUDIO_TX_BUF_SIZE);
+    if (!s_ws_mask_buf) s_ws_mask_buf = (uint8_t*)ps_malloc(WS_MASK_BUF_SIZE);
     if (!s_pcm_decode_buf) s_pcm_decode_buf = (int16_t*)ps_malloc(PCM_DECODE_BUF_SIZE);
     if (!s_pcm_resample_buf) s_pcm_resample_buf = (int16_t*)ps_malloc(PCM_DECODE_BUF_SIZE);
     if (!s_mic_accum_buf) s_mic_accum_buf = (int16_t*)ps_malloc(MIC_SEND_SAMPLES * sizeof(int16_t));
     if (!s_ring_buf) s_ring_buf = (int16_t*)ps_malloc(SPEAKER_RING_CAPACITY * sizeof(int16_t));
 
+    if (!s_tool_req_q) s_tool_req_q = xQueueCreate(8, sizeof(ToolCallRequest*));
+    if (!s_tool_resp_q) s_tool_resp_q = xQueueCreate(8, sizeof(ToolCallResult*));
+    if (!s_cancel_mux) s_cancel_mux = xSemaphoreCreateMutex();
+    if (!s_tool_worker_task && s_tool_req_q && s_tool_resp_q) {
+        xTaskCreatePinnedToCore(tool_worker_task_func, "tool_worker", 16384, NULL, 1, &s_tool_worker_task, 0);
+    }
+
     if (!mic_is_initialized()) {
         mic_init(MIC_SAMPLE_RATE);
     }
 
-    bool alloc_ok = s_ws_rx_buf && s_ws_tx_buf && s_ws_mask_buf && s_pcm_decode_buf && s_pcm_resample_buf && s_mic_accum_buf && s_ring_buf;
+    bool alloc_ok = s_ws_rx_buf && s_ws_tx_buf && s_ws_mask_buf && s_pcm_decode_buf && s_pcm_resample_buf && s_mic_accum_buf && s_ring_buf &&
+                    s_tool_req_q && s_tool_resp_q && s_tool_worker_task;
 
     Serial.printf("[GeminiLive] Initialized. Model: %s, Voice: %s, Buffers: %s\n", s_model.c_str(),
                   s_voice.length() > 0 ? s_voice.c_str() : "default", alloc_ok ? "OK" : "FAIL");
@@ -932,6 +998,15 @@ bool gemini_live_start() {
     }
 
     ring_clear();
+    clear_cancelled_ids();
+    s_session_id = s_session_id + 1;
+    s_pending_tool_calls = 0;
+    if (s_tool_resp_q) {
+        ToolCallResult* stale = nullptr;
+        while (xQueueReceive(s_tool_resp_q, &stale, 0) == pdTRUE) {
+            delete stale;
+        }
+    }
     s_stop_requested = false;
     s_setup_complete = false;
     s_ai_speaking = false;

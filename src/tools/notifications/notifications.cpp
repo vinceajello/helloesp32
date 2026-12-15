@@ -11,6 +11,8 @@
 
 #include "internals/audio/audio.h"
 #include "internals/ssd/ssd.h"
+#include "libraries/tool_utils/tool_registry.h"
+#include "libraries/tool_utils/tool_utils.h"
 #include "libraries/webtime/webtime.h"
 #include "llm/geminilive.h"
 #include "tools/reminders/reminders.h"
@@ -18,6 +20,20 @@
 #include "ui/face/ui_face.h"
 
 namespace {
+
+static const char* const kNotificationTools[] = {"read_notification", "remove_notification", "clear_notifications", nullptr};
+
+static const ToolSuiteEntry kNotificationSuite = {
+    "notifications",
+    kNotificationTools,
+    nullptr,
+    notifications_add_declarations,
+    notifications_execute,
+    UI_FACE_TOOL_NOTIFICATIONS,
+    4000,
+    "You have notification tools (read_notification, remove_notification, clear_notifications) to check or dismiss triggered notifications.",
+    nullptr
+};
 
 static SemaphoreHandle_t s_notif_mutex = nullptr;
 static TaskHandle_t s_watchdog_task = nullptr;
@@ -38,29 +54,7 @@ static String sanitize_id(const String& raw_id) {
     if (s.endsWith(".json") || s.endsWith(".JSON")) {
         s.remove(s.length() - 5);
     }
-    String out;
-    out.reserve(s.length());
-    for (size_t i = 0; i < s.length(); ++i) {
-        char c = s.charAt(i);
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-            out += c;
-        }
-    }
-    if (out.length() > 48) {
-        out.remove(48);
-    }
-    return out;
-}
-
-static String get_json_str(cJSON* obj, const char* key) {
-    if (!obj || !cJSON_IsObject(obj)) return "";
-    cJSON* item = cJSON_GetObjectItem(obj, key);
-    if (item && cJSON_IsString(item) && item->valuestring) {
-        String s(item->valuestring);
-        s.trim();
-        return s;
-    }
-    return "";
+    return tool_sanitize_id(s, 48, false);
 }
 
 static bool parse_local_datetime(const String& date_str, time_t& out_epoch) {
@@ -213,14 +207,14 @@ static bool check_due_reminders(time_t now) {
                         }
                         cJSON* doc = cJSON_Parse(content.c_str());
                         if (doc && cJSON_IsObject(doc)) {
-                            String rdate = get_json_str(doc, "reminder_date");
+                            String rdate = tool_get_json_string(doc, "reminder_date");
                             time_t target_epoch = 0;
                             if (parse_local_datetime(rdate, target_epoch) && target_epoch <= now) {
                                 DueItem item;
-                                item.id = get_json_str(doc, "reminder_id");
+                                item.id = tool_get_json_string(doc, "reminder_id");
                                 if (item.id.length() == 0) item.id = fname.substring(0, fname.length() - 5);
-                                item.title = get_json_str(doc, "reminder_name");
-                                item.message = get_json_str(doc, "reminder_text");
+                                item.title = tool_get_json_string(doc, "reminder_name");
+                                item.message = tool_get_json_string(doc, "reminder_text");
                                 item.scheduled_date = rdate;
                                 due.push_back(item);
                             }
@@ -270,14 +264,14 @@ static bool check_due_timers(time_t now) {
                         }
                         cJSON* doc = cJSON_Parse(content.c_str());
                         if (doc && cJSON_IsObject(doc)) {
-                            String tdate = get_json_str(doc, "timer_date");
+                            String tdate = tool_get_json_string(doc, "timer_date");
                             time_t target_epoch = 0;
                             if (parse_local_datetime(tdate, target_epoch) && target_epoch <= now) {
                                 DueItem item;
-                                item.id = get_json_str(doc, "timer_id");
+                                item.id = tool_get_json_string(doc, "timer_id");
                                 if (item.id.length() == 0) item.id = fname.substring(0, fname.length() - 5);
-                                item.title = get_json_str(doc, "timer_name");
-                                if (item.title.length() == 0) item.title = get_json_str(doc, "time_name");
+                                item.title = tool_get_json_string(doc, "timer_name");
+                                if (item.title.length() == 0) item.title = tool_get_json_string(doc, "time_name");
                                 item.message = "Timer finished";
                                 item.scheduled_date = tdate;
                                 due.push_back(item);
@@ -333,13 +327,13 @@ static void notifications_watchdog_task(void* /*param*/) {
 }
 
 static String format_notification_doc(cJSON* doc, const String& fallback_id) {
-    String id = get_json_str(doc, "notification_id");
+    String id = tool_get_json_string(doc, "notification_id");
     if (id.length() == 0) id = fallback_id;
-    String stype = get_json_str(doc, "source_type");
-    String title = get_json_str(doc, "title");
-    String msg = get_json_str(doc, "message");
-    String sched = get_json_str(doc, "scheduled_date");
-    String trig = get_json_str(doc, "triggered_date");
+    String stype = tool_get_json_string(doc, "source_type");
+    String title = tool_get_json_string(doc, "title");
+    String msg = tool_get_json_string(doc, "message");
+    String sched = tool_get_json_string(doc, "scheduled_date");
+    String trig = tool_get_json_string(doc, "triggered_date");
 
     String out = "ID: " + id;
     if (stype.length() > 0) out += " | Type: " + stype;
@@ -348,34 +342,6 @@ static String format_notification_doc(cJSON* doc, const String& fallback_id) {
     if (sched.length() > 0) out += " | Scheduled: " + sched;
     if (trig.length() > 0) out += " | Triggered: " + trig;
     return out;
-}
-
-static cJSON* get_or_create_function_declarations(cJSON* setup_obj) {
-    cJSON* tools_arr = cJSON_GetObjectItem(setup_obj, "tools");
-    if (!tools_arr || !cJSON_IsArray(tools_arr)) {
-        tools_arr = cJSON_AddArrayToObject(setup_obj, "tools");
-    }
-
-    cJSON* fn_decls = nullptr;
-    int count = cJSON_GetArraySize(tools_arr);
-    for (int i = 0; i < count; ++i) {
-        cJSON* item = cJSON_GetArrayItem(tools_arr, i);
-        if (item && cJSON_IsObject(item)) {
-            cJSON* existing = cJSON_GetObjectItem(item, "functionDeclarations");
-            if (existing && cJSON_IsArray(existing)) {
-                fn_decls = existing;
-                break;
-            }
-        }
-    }
-
-    if (!fn_decls) {
-        cJSON* tool_obj = cJSON_CreateObject();
-        fn_decls = cJSON_AddArrayToObject(tool_obj, "functionDeclarations");
-        cJSON_AddItemToArray(tools_arr, tool_obj);
-    }
-
-    return fn_decls;
 }
 
 }  // namespace
@@ -420,6 +386,7 @@ bool notifications_init() {
     }
 
     Serial.printf("[Notifications] Initialized (%s, watchdog running)\n", NOTIFICATIONS_DIR_PATH);
+    tool_registry_register(kNotificationSuite);
     return true;
 }
 
@@ -589,7 +556,7 @@ int clear_notifications() {
 void notifications_add_declarations(cJSON* setup_obj) {
     if (!setup_obj) return;
 
-    cJSON* decls = get_or_create_function_declarations(setup_obj);
+    cJSON* decls = tool_get_or_create_function_declarations(setup_obj);
 
     // 1. read_notification
     {
@@ -643,11 +610,11 @@ String notifications_execute(const char* name, cJSON* args) {
     if (!name) return "Error: missing tool name";
 
     if (strcmp(name, "read_notification") == 0) {
-        return read_notification(get_json_str(args, "notification_id"));
+        return read_notification(tool_get_json_string(args, "notification_id"));
     }
 
     if (strcmp(name, "remove_notification") == 0) {
-        String id = get_json_str(args, "notification_id");
+        String id = tool_get_json_string(args, "notification_id");
         if (id.length() == 0) return "Error: missing string argument 'notification_id'";
         bool ok = remove_notification(id);
         return ok ? ("Notification '" + id + "' removed.") : ("Error: notification '" + id + "' not found.");
